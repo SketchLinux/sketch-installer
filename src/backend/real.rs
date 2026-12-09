@@ -1,0 +1,362 @@
+//! The real backend: runs programs, writes files, and talks to
+//! NetworkManager over D-Bus. Only used when the installer is started with
+//! the explicit flag that allows it to change disks.
+
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+
+use super::{Backend, Cmd, Effect, Mode, Output, WifiTest};
+use crate::error::{Error, Result};
+use crate::model::backup::{SignIn, Target};
+use crate::model::network::WgConfig;
+use crate::nm;
+use crate::secret::Secret;
+
+/// Output kept per command; longer output keeps its end.
+const MAX_OUTPUT: usize = 4 << 20;
+
+pub struct Real {
+    /// The program that shows a provider's sign-in page, limited to the
+    /// hosts it is given with `--allow`.
+    pub signin_browser: String,
+    /// Where temporary files of the network tests and sign-ins go.
+    pub scratch: PathBuf,
+}
+
+fn spawn_error(cmd: &Cmd, e: &std::io::Error) -> Error {
+    Error::Spawn {
+        program: cmd.program.clone(),
+        message: e.to_string(),
+    }
+}
+
+fn push_capped(buf: &mut String, line: &str) {
+    buf.push_str(line);
+    buf.push('\n');
+    if buf.len() > MAX_OUTPUT {
+        let mut cut = buf.len() - MAX_OUTPUT;
+        while !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.replace_range(..cut, "");
+    }
+}
+
+impl Real {
+    fn command(cmd: &Cmd) -> Command {
+        let mut c = Command::new(&cmd.program);
+        c.args(&cmd.args)
+            .env("LC_ALL", "C")
+            .stdin(if cmd.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+}
+
+impl Backend for Real {
+    fn mode(&self) -> Mode {
+        Mode::Real
+    }
+
+    fn run(&self, cmd: &Cmd, line: &mut dyn FnMut(&str)) -> Result<Output> {
+        let mut child = Self::command(cmd)
+            .spawn()
+            .map_err(|e| spawn_error(cmd, &e))?;
+        if let (Some(secret), Some(mut stdin)) = (cmd.stdin.clone(), child.stdin.take()) {
+            // A separate thread, so a program that writes before it reads cannot block us.
+            thread::spawn(move || {
+                let _ = stdin.write_all(secret.expose().as_bytes());
+            });
+        }
+        let (tx, rx) = mpsc::channel::<(bool, String)>();
+        let mut readers = Vec::new();
+        for (is_err, pipe) in [
+            (
+                false,
+                child
+                    .stdout
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            ),
+            (
+                true,
+                child
+                    .stderr
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            ),
+        ] {
+            let Some(pipe) = pipe else { continue };
+            let tx = tx.clone();
+            readers.push(thread::spawn(move || {
+                let mut r = BufReader::new(pipe);
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    match r.read_until(b'\n', &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let s = String::from_utf8_lossy(&buf)
+                                .trim_end_matches(['\n', '\r'])
+                                .to_string();
+                            if tx.send((is_err, s)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        drop(tx);
+        let mut out = Output::default();
+        for (is_err, l) in rx {
+            line(&l);
+            push_capped(
+                if is_err {
+                    &mut out.stderr
+                } else {
+                    &mut out.stdout
+                },
+                &l,
+            );
+        }
+        for r in readers {
+            let _ = r.join();
+        }
+        let status = child.wait().map_err(|e| spawn_error(cmd, &e))?;
+        match status.code() {
+            Some(c) => out.code = c,
+            None => {
+                return Err(Error::Killed {
+                    program: cmd.program.clone(),
+                    output: out.stderr,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn write_file(&self, path: &Path, data: &[u8], mode: u32, _effect: Effect) -> Result<()> {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let tmp = path.with_file_name(format!(".{name}.sketch-tmp"));
+        let write = || -> std::io::Result<()> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(mode)
+                .open(&tmp)?;
+            // The mode of an existing temporary file is not changed by open.
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+            f.write_all(data)?;
+            f.sync_all()?;
+            fs::rename(&tmp, path)?;
+            if let Some(dir) = path.parent() {
+                fs::File::open(dir)?.sync_all()?;
+            }
+            Ok(())
+        };
+        write().map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            Error::io(path, &e)
+        })
+    }
+
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+        fs::read(path).map_err(|e| Error::io(path, &e))
+    }
+
+    fn read_dir(&self, path: &Path) -> Result<Vec<String>> {
+        let rd = fs::read_dir(path).map_err(|e| Error::io(path, &e))?;
+        let mut v: Vec<String> = rd
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
+            .collect();
+        v.sort();
+        Ok(v)
+    }
+
+    fn create_dir_all(&self, path: &Path, mode: u32, _effect: Effect) -> Result<()> {
+        fs::create_dir_all(path)
+            .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
+            .map_err(|e| Error::io(path, &e))
+    }
+
+    fn remove_file(&self, path: &Path, _effect: Effect) -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::io(path, &e)),
+        }
+    }
+
+    fn spawn(&self, cmd: &Cmd) -> Result<()> {
+        Command::new(&cmd.program)
+            .args(&cmd.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| spawn_error(cmd, &e))
+    }
+
+    fn test_wifi(&self, test: &WifiTest) -> Result<String> {
+        nm::try_profile(
+            &self.scratch_profile("wifi-test"),
+            &test.profile,
+            Some(&test.device),
+        )
+    }
+
+    fn test_wireguard(&self, _cfg: &WgConfig, profile: &Secret) -> Result<String> {
+        nm::try_profile(&self.scratch_profile("wireguard-test"), profile, None)
+    }
+
+    fn sign_in(&self, target: Target, proton: Option<(&str, &Secret, &str)>) -> Result<SignIn> {
+        let Some((kind, remote)) = target.rclone() else {
+            return Err(Error::Invalid("This backup target has no sign-in.".into()));
+        };
+        fs::create_dir_all(&self.scratch).map_err(|e| Error::io(&self.scratch, &e))?;
+        let conf = self.scratch.join("rclone-signin.conf");
+        let result = match (target, proton) {
+            (Target::Proton, Some((user, pass, code))) => {
+                self.proton_sign_in(&conf, remote, user, pass, code)
+            }
+            _ => self.web_sign_in(kind, remote, target),
+        };
+        let _ = fs::remove_file(&conf);
+        result
+    }
+}
+
+impl Real {
+    /// Volatile profiles in /run are loaded by NetworkManager but never saved.
+    fn scratch_profile(&self, name: &str) -> PathBuf {
+        PathBuf::from(format!(
+            "/run/NetworkManager/system-connections/sketch-installer-{name}.nmconnection"
+        ))
+    }
+
+    fn rclone(&self, args: &[&str], stdin: Option<&Secret>) -> Result<Output> {
+        let mut cmd = Cmd::new(Effect::Live, "rclone", args);
+        cmd.stdin = stdin.cloned();
+        let out = self.run(&cmd, &mut |_| {})?;
+        if out.ok() {
+            Ok(out)
+        } else {
+            Err(Error::Command {
+                program: "rclone".into(),
+                code: out.code,
+                output: out.stderr,
+            })
+        }
+    }
+
+    fn proton_sign_in(
+        &self,
+        conf: &Path,
+        remote: &str,
+        user: &str,
+        pass: &Secret,
+        code: &str,
+    ) -> Result<SignIn> {
+        let obscured = self
+            .rclone(&["obscure", "-"], Some(pass))?
+            .stdout
+            .trim()
+            .to_string();
+        let mut body =
+            format!("[{remote}]\ntype = protondrive\nusername = {user}\npassword = {obscured}\n");
+        if !code.trim().is_empty() {
+            body.push_str(&format!("2fa = {}\n", code.trim()));
+        }
+        self.write_file(conf, body.as_bytes(), 0o600, Effect::Live)?;
+        let conf_s = conf.display().to_string();
+        // Logging in once stores the session in the configuration, so the
+        // one-time code is not needed again.
+        self.rclone(&["about", &format!("{remote}:"), "--config", &conf_s], None)?;
+        let text = fs::read_to_string(conf).map_err(|e| Error::io(conf, &e))?;
+        let text: String = text
+            .lines()
+            .filter(|l| !l.starts_with("2fa"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        Ok(SignIn {
+            account: user.to_string(),
+            token: Secret::new(text),
+        })
+    }
+
+    fn web_sign_in(&self, kind: &str, remote: &str, target: Target) -> Result<SignIn> {
+        let host = target.web().unwrap_or_default();
+        let cmd = Cmd::new(
+            Effect::Live,
+            "rclone",
+            &["authorize", kind, "--auth-no-open-browser"],
+        );
+        let mut child = Self::command(&cmd)
+            .spawn()
+            .map_err(|e| spawn_error(&cmd, &e))?;
+        let stderr = child.stderr.take();
+        let stdout = child.stdout.take();
+        // rclone prints the local address to open on stderr, and the token on stdout.
+        let url = stderr.and_then(|s| {
+            BufReader::new(s)
+                .lines()
+                .map_while(std::result::Result::ok)
+                .find_map(|l| {
+                    l.split_whitespace()
+                        .find(|w| w.starts_with("http://127.0.0.1:"))
+                        .map(str::to_string)
+                })
+        });
+        let Some(url) = url else {
+            let _ = child.kill();
+            return Err(Error::Check("rclone did not offer a sign-in page.".into()));
+        };
+        let browser = Cmd::new(
+            Effect::Live,
+            &self.signin_browser,
+            &["--allow", host, "--allow", "127.0.0.1", &url],
+        );
+        self.spawn(&browser)?;
+        let mut text = String::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_string(&mut text);
+        }
+        let _ = child.wait();
+        let token = text
+            .split("--->")
+            .nth(1)
+            .and_then(|t| t.split("<---").next())
+            .map(str::trim)
+            .filter(|t| t.starts_with('{'))
+            .ok_or_else(|| {
+                Error::Check("The sign-in did not finish; no token came back.".into())
+            })?;
+        let mut body = format!("[{remote}]\ntype = {kind}\ntoken = {token}\n");
+        if kind == "drive" {
+            body.push_str("scope = drive.file\n");
+        }
+        if kind == "onedrive" {
+            body.push_str("drive_type = personal\n");
+        }
+        Ok(SignIn {
+            account: format!("your {} account", target.name()),
+            token: Secret::new(body),
+        })
+    }
+}
