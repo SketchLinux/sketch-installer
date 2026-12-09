@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::log::{Kind, Logger};
 use crate::model::disks::{Disk, DiskKind, Tpm};
-use crate::model::hardware::{DevKind, Device, Dmi, Report, parse_facter};
+use crate::model::hardware::{Report, parse_facter};
 use crate::model::kernel::{Arch, LEVEL2, LEVEL3, LEVEL4, Machine, parse_machine};
 use crate::model::network::{Found, Iface, IfaceKind, Security, WifiNet};
 use crate::nm;
@@ -648,175 +648,63 @@ impl System for Sample {
     }
 }
 
-/// The hardware report of a sample machine, as in the design review.
+/// The hardware report of a sample machine: the distribution's example
+/// reports where there is one, otherwise a small report in the same format.
 pub fn sample_report(cpu: SampleCpu) -> Report {
-    let pci = |v: u16, d: u16, class: &str, name: &str, slot: &str, drv: &str| Device {
-        kind: if class.starts_with("03") {
-            DevKind::Gpu
-        } else {
-            DevKind::Npu
-        },
-        name: name.into(),
-        pci: Some((v, d)),
-        compatible: None,
-        class: class.into(),
-        slot: slot.into(),
-        driver: drv.into(),
+    let json = match cpu {
+        SampleCpu::Zen5 => include_str!("../data/reports/desktop-nvidia-amd.json").to_string(),
+        SampleCpu::Intel => include_str!("../data/reports/laptop-intel-npu.json").to_string(),
+        SampleCpu::Z13 => include_str!("../data/reports/rog-flow-strix-halo.json").to_string(),
+        SampleCpu::Snapdragon => include_str!("../data/reports/snapdragon.json").to_string(),
+        SampleCpu::RyzenAi => facter_json(
+            &[
+                (1, 3, 0, 0x1002, 0x150e, "Strix Point", "0000:c4:00.0"),
+                (2, 0x11, 0x80, 0x1022, 0x17f0, "NPU", "0000:c5:00.1"),
+            ],
+            ("Framework", "Laptop 13 (AMD Ryzen AI 300 Series)", 10),
+        ),
+        SampleCpu::Old => facter_json(
+            &[(1, 3, 0, 0x8086, 0x0152, "Ivy Bridge GT1", "0000:00:02.0")],
+            ("Dell Inc.", "OptiPlex 7010", 3),
+        ),
+        SampleCpu::Spark => facter_json(
+            &[(1, 3, 2, 0x10de, 0x2e12, "GB10", "000f:01:00.0")],
+            ("NVIDIA", "DGX Spark", 3),
+        ),
     };
-    let dt = |kind, c: &str, name: &str, drv: &str| Device {
-        kind,
-        name: name.into(),
-        pci: None,
-        compatible: Some(c.into()),
-        class: "platform".into(),
-        slot: "devicetree".into(),
-        driver: drv.into(),
-    };
-    let dmi = |v: &str, p: &str, c: &str| {
-        Some(Dmi {
-            vendor: v.into(),
-            product: p.into(),
-            chassis: c.into(),
+    parse_facter(&json).unwrap_or_default()
+}
+
+/// A small report in the format of nixos-facter: PCI devices as (index,
+/// base class, sub class, vendor, device, name, slot), and the SMBIOS
+/// manufacturer, product and chassis type.
+fn facter_json(
+    devices: &[(u32, u32, u32, u32, u32, &str, &str)],
+    smbios: (&str, &str, u32),
+) -> String {
+    let id = |v: u32| serde_json::json!({ "hex": format!("{v:04x}"), "value": v });
+    let list: Vec<serde_json::Value> = devices
+        .iter()
+        .map(|&(index, base, sub, vendor, device, name, slot)| {
+            serde_json::json!({
+                "index": index,
+                "base_class": id(base),
+                "sub_class": id(sub),
+                "vendor": id(vendor),
+                "device": { "hex": format!("{device:04x}"), "value": device, "name": name },
+                "sysfs_bus_id": slot,
+            })
         })
-    };
-    let (devices, dmi) = match cpu {
-        SampleCpu::Zen5 => (
-            vec![
-                pci(
-                    0x10de,
-                    0x2704,
-                    "0300",
-                    "NVIDIA GeForce RTX 4080",
-                    "0000:01:00.0",
-                    "nouveau",
-                ),
-                pci(
-                    0x1002,
-                    0x13c0,
-                    "0300",
-                    "AMD Radeon graphics (integrated)",
-                    "0000:7c:00.0",
-                    "amdgpu",
-                ),
-            ],
-            dmi("Micro-Star International Co., Ltd.", "MS-7E12", "desktop"),
-        ),
-        SampleCpu::Intel => (
-            vec![
-                pci(
-                    0x8086,
-                    0x7d55,
-                    "0300",
-                    "Intel Arc graphics (integrated)",
-                    "0000:00:02.0",
-                    "i915",
-                ),
-                pci(
-                    0x8086,
-                    0x7d1d,
-                    "1200",
-                    "Intel NPU",
-                    "0000:00:0b.0",
-                    "intel_vpu",
-                ),
-            ],
-            dmi("LENOVO", "ThinkPad X1 Carbon Gen 12", "notebook"),
-        ),
-        SampleCpu::RyzenAi => (
-            vec![
-                pci(
-                    0x1002,
-                    0x150e,
-                    "0300",
-                    "AMD Radeon 890M (integrated)",
-                    "0000:c4:00.0",
-                    "amdgpu",
-                ),
-                pci(
-                    0x1022,
-                    0x17f0,
-                    "1180",
-                    "AMD XDNA 2 NPU",
-                    "0000:c5:00.1",
-                    "amdxdna",
-                ),
-            ],
-            dmi(
-                "Framework",
-                "Laptop 13 (AMD Ryzen AI 300 Series)",
-                "notebook",
-            ),
-        ),
-        SampleCpu::Z13 => (
-            vec![
-                pci(
-                    0x1002,
-                    0x1586,
-                    "0300",
-                    "AMD Radeon 8060S (integrated)",
-                    "0000:c4:00.0",
-                    "amdgpu",
-                ),
-                pci(
-                    0x1022,
-                    0x17f0,
-                    "1180",
-                    "AMD XDNA 2 NPU",
-                    "0000:c5:00.1",
-                    "amdxdna",
-                ),
-            ],
-            dmi("ASUSTeK COMPUTER INC.", "ROG Flow Z13 GZ302EA", "tablet"),
-        ),
-        SampleCpu::Old => (
-            vec![pci(
-                0x8086,
-                0x0152,
-                "0300",
-                "Intel HD Graphics 2500",
-                "0000:00:02.0",
-                "i915",
-            )],
-            dmi("Dell Inc.", "OptiPlex 7010", "desktop"),
-        ),
-        SampleCpu::Spark => (
-            vec![pci(
-                0x10de,
-                0x2e12,
-                "0302",
-                "NVIDIA GB10 (Blackwell, integrated)",
-                "000f:01:00.0",
-                "none",
-            )],
-            dmi("NVIDIA", "DGX Spark", "desktop"),
-        ),
-        SampleCpu::Snapdragon => (
-            vec![
-                dt(
-                    DevKind::Gpu,
-                    "qcom,adreno-43050c01",
-                    "Qualcomm Adreno X1-85",
-                    "msm",
-                ),
-                dt(
-                    DevKind::Npu,
-                    "qcom,fastrpc",
-                    "Qualcomm Hexagon NPU",
-                    "fastrpc",
-                ),
-            ],
-            dmi(
-                "Microsoft Corporation",
-                "Microsoft Surface Pro, 11th Edition",
-                "detachable",
-            ),
-        ),
-    };
-    Report {
-        devices,
-        dmi,
-        json: "{\"version\":1,\"hardware\":{},\"smbios\":{}}\n".into(),
-    }
+        .collect();
+    serde_json::json!({
+        "version": 1,
+        "hardware": { "pci": list },
+        "smbios": {
+            "system": { "manufacturer": smbios.0, "product": smbios.1 },
+            "chassis": [{ "chassis_type": id(smbios.2) }],
+        },
+    })
+    .to_string()
 }
 
 #[cfg(test)]

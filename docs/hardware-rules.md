@@ -1,130 +1,47 @@
 # Hardware rules
 
-The installer matches the hardware it finds against three tables of the
-distribution, in TOML:
+The hardware tables belong to the distribution: `hardware/graphics.toml`,
+`hardware/accelerators.toml` and `hardware/platforms.toml` of
+[SketchLinux/sketch](https://github.com/SketchLinux/sketch). Their format is
+described in `hardware/README.md` there; that README is the one definition
+of the schema. The distribution applies the rules itself, from the
+nixos-facter report of each host (`sketch.lib.hardware` and its NixOS module).
 
-| Table | Applies to |
-| :--- | :--- |
-| `graphics.toml` | Display controllers (PCI base class `03`) and devicetree GPUs |
-| `accelerators.toml` | NPUs (PCI base classes `11` and `12`) and devicetree NPUs |
-| `platforms.toml` | The machine as a whole: the SMBIOS model, the chassis, PCI ids |
+The installer only shows, on the Kernel sheet, what those rules will do on
+this machine, so that the operator can decide about proprietary drivers. Its
+matching follows the distribution's `lib/hardware.nix`:
 
-The tables are data. The installer names no driver and no model in its code;
-it only shows what the tables match and writes one switch into the host file.
-The distribution applies the matched rules itself, from the same report and
-the same tables.
+* every device of the report once (by its `index`), with the PCI class and
+  subclass as four hex digits, and devicetree compatible strings from an
+  `of:` module alias;
+* for each device, the matching rule with the highest priority among those
+  that are allowed (`free`, `required`, or any rule when proprietary drivers
+  are on); the first rule of the table wins a tie;
+* for the machine, the same choice within each `group` of `platforms.toml`.
 
-The installer reads the tables from the directory given with
-`--hardware-rules <dir>`. Without that flag it uses the test copies in
-[`data/hardware/`](../data/hardware), and the Kernel sheet says so
-("Rules: the installer's test copy").
+Of the fields of a rule the installer uses `id`, `description` (what the rule
+sets up), `priority`, `free`, `required`, `integrated` (to say when two GPUs
+share the work with PRIME offload), `group`, `installs` (what a non-free rule
+installs, for the tickbox; `description` when it is missing),
+`nixos_hardware`, the `reason` of each quirk, and the match keys. Keys it does
+not use are ignored; a key of the wrong type is an error, shown on the sheet.
 
-## Where the hardware comes from
+## Where the tables come from
 
-The installer runs `nixos-facter` (as root, or with `sudo -n` when it runs as
-another user) and reads its JSON report:
+The live image starts the installer with
+`--hardware-rules <distribution>/hardware`. Without that flag it uses copies
+of the distribution's tables in [`data/hardware/`](../data/hardware), for the
+tests and the dry run; the Kernel sheet says which tables it shows.
+[`data/reports/`](../data/reports) holds the example reports of the
+distribution's checks, which the tests and the sample machines use. Update
+both with the distribution's tables (see [`data/README.md`](../data/README.md)).
 
-* **Devices:** every item of the report's `hardware` section whose
-  `base_class` is `03` (a GPU) or `11` / `12` (an NPU). The installer reads
-  the PCI vendor and device ids (`vendor.value`, `device.value`), the class
-  (`base_class` and `sub_class`, as four hex digits such as `0300`), the slot
-  (`sysfs_bus_id`) and the driver bound now (`driver`). A devicetree device
-  has a `compatible` string in place of PCI ids.
-* **Model:** `smbios.system.manufacturer` and `smbios.system.product`, and the
-  chassis type from `smbios.chassis.chassis_type.name`, in lower case
-  (for example `desktop`, `notebook`, `tablet`, `detachable`).
+## The tickbox
 
-## Device rules: `graphics.toml` and `accelerators.toml`
-
-Each table is a list of `[[rule]]` entries:
-
-```toml
-[[rule]]
-id = "nvidia-open"
-free = false
-priority = 20
-sets = "hardware.nvidia.open = true"
-package = "NVIDIA 580 driver (open kernel modules, NVIDIA user-space libraries)"
-match = { vendor = "10de", class = ["0300", "0302"], device_min = "1e00" }
-```
-
-| Key | Required | Meaning |
-| :--- | :--- | :--- |
-| `id` | yes | The rule's name, shown as a tag on the sheet and on Review. |
-| `sets` | yes | What the rule sets up, in a few words, for the screen. |
-| `match` | yes | Which devices the rule applies to (see below). |
-| `free` | no, default `true` | `false` for a rule that installs proprietary software. |
-| `priority` | no, default `0` | Higher wins when several rules match one device. |
-| `required` | no, default `false` | The device works only with this rule. |
-| `package` | for non-free rules | What is installed, as the tickbox message names it. |
-
-### `match`
-
-Every key that is set must match. A `match` with none of `vendor`, `devices`,
-`class` or `compatible` matches nothing.
-
-| Key | Meaning |
-| :--- | :--- |
-| `vendor` | The PCI vendor id, in hex (`"10de"`). |
-| `devices` | PCI device ids, in hex; any one of them. |
-| `device_min`, `device_max` | The lowest and highest PCI device id, in hex, both included. |
-| `class` | Prefixes of the four-digit hex class: `"03"` is any display controller, `"0302"` only 3D controllers. |
-| `compatible` | Devicetree compatible strings, as globs: `*` matches any run of characters (`"qcom,adreno*"`). |
-
-### How a rule is chosen
-
-For each device, the installer collects the rules that match it and sorts
-them by `priority`, highest first.
-
-* **Free software only (the default).** The device gets the highest free
-  rule. If a non-free rule also matches, the sheet shows it next to the free
-  one ("non-free: nvidia-open") and offers the tickbox
-  **Proprietary drivers for this hardware**, off by default.
-* **Tickbox on.** Every device with a matching non-free rule gets its
-  highest non-free rule.
-* **Required.** When the highest rule of a device is `required = true`, that
-  rule applies without the tickbox: the tickbox is shown checked and locked,
-  and its message says the device works only with it.
-* **No rule.** The device keeps the distribution's defaults ("no rule:
-  generic").
-
-When one display GPU gets a non-free rule and another a free one, the sheet
-says that the integrated GPU drives the screen and the other runs on demand
-(PRIME offload).
-
-Unknown keys are an error, so a mistake in a table is reported instead of
-being ignored.
-
-## Platform rules: `platforms.toml`
-
-Platform rules are free and are applied automatically; they need no tickbox.
-The Kernel sheet lists them in Table 2, under the machine model.
-
-```toml
-[[rule]]
-id = "quirk: strix-halo-display"
-sets = "amdgpu display flicker workaround (kernel parameters)"
-reason = "Panel self refresh makes the internal display flicker on Strix Halo."
-match = { pci = ["1002:1586"] }
-```
-
-| Key | Required | Meaning |
-| :--- | :--- | :--- |
-| `id` | yes | The rule's name, shown as a tag. |
-| `sets` | yes | What the rule sets up, in a few words. |
-| `match` | yes | Which machines the rule applies to (see below). |
-| `reason` | no | Why a quirk is needed; shown under the rule. |
-| `nixos_hardware` | no | The nixos-hardware module the rule imports. |
-
-`match` keys, every one that is set must match (a `match` with no key matches
-nothing):
-
-| Key | Meaning |
-| :--- | :--- |
-| `vendor` | A glob on the SMBIOS system manufacturer (`"ASUSTeK*"`). |
-| `product` | A glob on the SMBIOS product name (`"*ROG*"`). |
-| `chassis` | Chassis types, lower case; any one of them. |
-| `pci` | PCI ids as `vendor:device` in hex; matches when any of them is present. |
+**Proprietary drivers for this hardware** is shown when a non-free rule
+would apply with it on. It is off by default. When a rule that applies is
+both non-free and `required` (the hardware has no free driver), it is checked
+and locked. Its message names what the non-free rules install.
 
 ## What the installer writes
 
@@ -141,16 +58,16 @@ and the report itself as `hosts/<host>/facter.json`, in place of a
 With proprietary drivers on, the build that proves the configuration before
 any disk is written runs without `--offline`, because the drivers are
 downloaded. When the tickbox is on but no network is set up on sheet 4, the
-install does not start (a required rule is not blocked this way: the image
-for that hardware can carry its drivers).
+install does not start. A required rule is not blocked this way, because the
+image for that hardware can carry its drivers.
 
-### When nixos-facter fails
+## When nixos-facter fails
 
 * **On the Kernel sheet:** the section says that no report was given and why,
   and that the hardware is described by a generic `hardware.nix` instead.
 * **During the install:** the step "Writing the host files" runs
   `nixos-facter` again. If it fails or prints no usable report, the log says
-  so, the installer runs
+  so. The installer then runs
   `nixos-generate-config --no-filesystems --show-hardware-config`, writes its
   output as `hosts/<host>/hardware.nix`, and the host file imports it
   (`imports = [ ./hardware.nix ];`) without the `hardware.facter` line. A

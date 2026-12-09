@@ -1,48 +1,46 @@
-//! Sheet 3, graphics and accelerators: the GPUs and NPUs of the hardware
-//! report (nixos-facter), the machine model from SMBIOS, and the rules of the
-//! distribution's tables (`hardware/graphics.toml`, `accelerators.toml`,
-//! `platforms.toml`) that match them. The tables are data: no driver and no
-//! model is named in this code.
+//! Sheet 3, graphics, accelerators and platform rules: the devices and the
+//! SMBIOS data of the hardware report (nixos-facter), matched against the
+//! distribution's tables `hardware/graphics.toml`, `accelerators.toml` and
+//! `platforms.toml`. The format of the tables is the distribution's
+//! (`hardware/README.md` of SketchLinux/sketch), and the matching follows
+//! its `lib/hardware.nix`, so the sheet shows what the installed system will
+//! do. No driver and no model is named in this code.
+
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DevKind {
-    Gpu,
-    Npu,
-}
-
-/// A GPU or an NPU of the report.
+/// A device of the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
-    pub kind: DevKind,
+    pub index: u64,
     pub name: String,
-    /// PCI vendor and device ids, when it is a PCI device.
-    pub pci: Option<(u16, u16)>,
-    /// The devicetree compatible string, when it is a platform device.
-    pub compatible: Option<String>,
-    /// PCI base class and sub class, as four hex digits ("0300").
+    pub vendor: Option<u64>,
+    pub device: Option<u64>,
+    /// PCI class and subclass as four hex digits ("0300"), or "".
     pub class: String,
+    /// Devicetree compatible strings, from an `of:` module alias.
+    pub compatible: Vec<String>,
     pub slot: String,
     /// The kernel driver bound now, or "none".
     pub driver: String,
 }
 
 impl Device {
-    /// `vendor:device` in hex, or the compatible string.
+    /// `vendor:device` in hex, or the first compatible string.
     pub fn id(&self) -> String {
-        match (self.pci, &self.compatible) {
-            (Some((v, d)), _) => format!("{v:04x}:{d:04x}"),
-            (None, Some(c)) => c.clone(),
-            (None, None) => "unknown".into(),
+        match (self.vendor, self.device, self.compatible.first()) {
+            (Some(v), Some(d), _) => format!("{v:04x}:{d:04x}"),
+            (_, _, Some(c)) => c.clone(),
+            _ => "unknown".into(),
         }
     }
 
     pub fn is_display(&self) -> bool {
-        self.kind == DevKind::Gpu
+        self.class.starts_with("03")
     }
 }
 
@@ -51,8 +49,35 @@ impl Device {
 pub struct Dmi {
     pub vendor: String,
     pub product: String,
-    /// The chassis type in lower case ("desktop", "notebook", "tablet", …).
-    pub chassis: String,
+    pub board: String,
+    /// SMBIOS chassis types (3 desktop, 10 notebook, 30 tablet, …).
+    pub chassis: Vec<u64>,
+}
+
+impl Dmi {
+    pub fn chassis_name(&self) -> String {
+        let name = |c: u64| match c {
+            3 => "desktop".to_string(),
+            4 => "low profile desktop".into(),
+            6 => "mini tower".into(),
+            7 => "tower".into(),
+            8 => "portable".into(),
+            9 => "laptop".into(),
+            10 => "notebook".into(),
+            13 => "all in one".into(),
+            14 => "sub notebook".into(),
+            30 => "tablet".into(),
+            31 => "convertible".into(),
+            32 => "detachable".into(),
+            35 => "mini PC".into(),
+            n => format!("chassis type {n}"),
+        };
+        self.chassis
+            .iter()
+            .map(|c| name(*c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// What the installer uses of a nixos-facter report, and the report itself.
@@ -64,23 +89,26 @@ pub struct Report {
     pub json: String,
 }
 
-fn num(v: Option<&Value>) -> Option<u64> {
-    let v = v?;
-    v.get("value")
-        .and_then(Value::as_u64)
-        .or_else(|| v.as_u64())
+/// The value of an id of the report (`{ hex, name, value }`).
+fn id_value(v: Option<&Value>) -> Option<u64> {
+    v?.get("value").and_then(Value::as_u64)
 }
 
-fn name(v: Option<&Value>) -> Option<String> {
+fn id_name(v: Option<&Value>) -> Option<String> {
     v?.get("name").and_then(Value::as_str).map(str::to_string)
 }
 
-/// PCI base classes: display controllers, and the classes NPUs use
-/// (processing accelerators, signal processing controllers).
-const DISPLAY: u64 = 0x03;
-const ACCELERATOR_CLASSES: [u64; 2] = [0x12, 0x11];
+/// The compatible strings of an alias `of:N<name>T<type>C<compatible>C<compatible>…`.
+pub fn compatibles(alias: &str) -> Vec<String> {
+    if !alias.starts_with("of:") {
+        return Vec::new();
+    }
+    let after_type = alias.split('T').skip(1).collect::<Vec<_>>().join("T");
+    after_type.split('C').skip(1).map(str::to_string).collect()
+}
 
-/// Reads a nixos-facter report.
+/// Reads a nixos-facter report. Every device is listed once (the report
+/// lists a device under each of its classes).
 pub fn parse_facter(json: &str) -> Result<Report> {
     let v: Value = serde_json::from_str(json)
         .map_err(|e| Error::Probe(format!("The hardware report could not be read: {e}")))?;
@@ -88,63 +116,45 @@ pub fn parse_facter(json: &str) -> Result<Report> {
         .get("hardware")
         .and_then(Value::as_object)
         .ok_or_else(|| Error::Probe("The hardware report has no hardware section.".into()))?;
-    let mut devices = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for items in hw.values() {
-        let Some(items) = items.as_array() else {
-            continue;
-        };
-        for it in items {
-            let base = num(it.get("base_class"));
-            let kind = match base {
-                Some(DISPLAY) => DevKind::Gpu,
-                Some(b) if ACCELERATOR_CLASSES.contains(&b) => DevKind::Npu,
-                _ => continue,
-            };
-            let slot = it
-                .get("sysfs_bus_id")
-                .and_then(Value::as_str)
-                .unwrap_or("devicetree")
-                .to_string();
-            if !seen.insert(slot.clone()) {
+    let mut by_index: BTreeMap<u64, Device> = BTreeMap::new();
+    for items in hw.values().filter_map(Value::as_array) {
+        for d in items {
+            let Some(index) = d.get("index").and_then(Value::as_u64) else {
                 continue;
-            }
-            let pci = match (num(it.get("vendor")), num(it.get("device"))) {
-                (Some(ve), Some(de)) => u16::try_from(ve).ok().zip(u16::try_from(de).ok()),
-                _ => None,
             };
-            let compatible = it
-                .get("compatible")
+            let base = id_value(d.get("base_class"));
+            let sub = id_value(d.get("sub_class"));
+            let class = match (base, sub) {
+                (Some(b), Some(s)) => format!("{b:02x}{s:02x}"),
+                (Some(b), None) => format!("{b:02x}"),
+                _ => String::new(),
+            };
+            let alias = d
+                .get("module_alias")
                 .and_then(Value::as_str)
-                .map(str::to_string);
-            let class = format!(
-                "{:02x}{:02x}",
-                base.unwrap_or(0),
-                num(it.get("sub_class")).unwrap_or(0)
-            );
-            let dev_name = [
-                name(it.get("device")),
-                it.get("model").and_then(Value::as_str).map(str::to_string),
-                name(it.get("sub_class")),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Unknown device".into());
-            let vendor_name = name(it.get("vendor")).unwrap_or_default();
-            let full = if vendor_name.is_empty() || dev_name.contains(&vendor_name) {
-                dev_name
-            } else {
-                format!("{vendor_name} {dev_name}")
+                .unwrap_or_default();
+            let slot = d
+                .get("sysfs_bus_id")
+                .or_else(|| d.get("sysfs_id"))
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("index {index}"), str::to_string);
+            let model = d.get("model").and_then(Value::as_str).map(str::to_string);
+            let dev_name = id_name(d.get("device"))
+                .or(model)
+                .unwrap_or_else(|| "Unknown device".into());
+            let name = match id_name(d.get("vendor")) {
+                Some(v) if !dev_name.contains(&v) => format!("{v} {dev_name}"),
+                _ => dev_name,
             };
-            devices.push(Device {
-                kind,
-                name: full,
-                pci,
-                compatible,
+            by_index.entry(index).or_insert(Device {
+                index,
+                name,
+                vendor: id_value(d.get("vendor")),
+                device: id_value(d.get("device")),
                 class,
+                compatible: compatibles(alias),
                 slot,
-                driver: it
+                driver: d
                     .get("driver")
                     .and_then(Value::as_str)
                     .unwrap_or("none")
@@ -152,250 +162,167 @@ pub fn parse_facter(json: &str) -> Result<Report> {
             });
         }
     }
-    let dmi = v.get("smbios").and_then(|s| {
-        // nixos-facter writes each SMBIOS table as an object (older versions: a list).
-        let pick = |key: &str| {
-            s.get(key).map(|t| {
-                if let Some(a) = t.as_array() {
-                    a.first().cloned().unwrap_or(Value::Null)
-                } else {
-                    t.clone()
-                }
-            })
+    let dmi = v.get("smbios").map(|s| {
+        let text = |t: &str, k: &str| {
+            s.get(t)
+                .and_then(|x| x.get(k))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string()
         };
-        let sys = pick("system")?;
-        let vendor = sys
-            .get("manufacturer")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let product = sys
-            .get("product")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let chassis = pick("chassis")
-            .and_then(|c| name(c.get("chassis_type")))
-            .unwrap_or_default()
-            .to_lowercase();
-        (!vendor.is_empty() || !product.is_empty()).then_some(Dmi {
-            vendor,
-            product,
+        let chassis = match s.get("chassis") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|c| id_value(c.get("chassis_type")))
+                .collect(),
+            Some(c) => id_value(c.get("chassis_type")).into_iter().collect(),
+            None => Vec::new(),
+        };
+        Dmi {
+            vendor: text("system", "manufacturer"),
+            product: text("system", "product"),
+            board: text("board", "product"),
             chassis,
-        })
+        }
     });
     Ok(Report {
-        devices,
+        devices: by_index.into_values().collect(),
         dmi,
         json: json.to_string(),
     })
 }
 
-/// A simple glob: `*` matches any run of characters; nothing else is special.
-pub fn glob(pattern: &str, s: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == s;
-    }
-    let mut rest = s;
-    for (i, p) in parts.iter().enumerate() {
-        if p.is_empty() {
-            continue;
-        }
-        if i == 0 {
-            match rest.strip_prefix(p) {
-                Some(r) => rest = r,
-                None => return false,
-            }
-        } else if i == parts.len() - 1 {
-            return rest.ends_with(p);
-        } else {
-            match rest.find(p) {
-                Some(at) => rest = rest.get(at + p.len()..).unwrap_or_default(),
-                None => return false,
-            }
-        }
-    }
-    true
-}
-
-fn hex(s: &str) -> Option<u16> {
-    u16::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
-}
-
-/// What a device rule matches. Every key that is set must match.
+/// The match of a rule. Keys this installer does not use are ignored; a key
+/// of the wrong type is an error.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct DeviceMatch {
-    /// PCI vendor id, hex.
-    pub vendor: Option<String>,
-    /// PCI device ids, hex.
-    pub devices: Option<Vec<String>>,
-    /// Lowest and highest PCI device id, hex.
-    pub device_min: Option<String>,
-    pub device_max: Option<String>,
-    /// Prefixes of the class (hex): "03" for any display controller, "0302", …
+pub struct Match {
     pub class: Option<Vec<String>>,
-    /// Devicetree compatible strings (globs).
+    pub vendor: Option<u64>,
+    pub device: Option<Vec<u64>>,
+    pub device_ranges: Option<Vec<[u64; 2]>>,
     pub compatible: Option<Vec<String>>,
+    pub system_vendor: Option<Vec<String>>,
+    pub product_name: Option<Vec<String>>,
+    pub product_name_prefix: Option<Vec<String>>,
+    pub board_name: Option<Vec<String>>,
+    pub chassis_type: Option<Vec<u64>>,
+    pub has_device: Option<Box<Match>>,
 }
 
-impl DeviceMatch {
-    pub fn matches(&self, d: &Device) -> bool {
-        let id = d.pci;
-        if let Some(v) = &self.vendor
-            && id.map(|x| x.0) != hex(v)
-        {
+impl Match {
+    fn is_empty(&self) -> bool {
+        *self == Match::default()
+    }
+
+    pub fn matches_device(&self, d: &Device) -> bool {
+        if self.is_empty() {
             return false;
         }
-        if let Some(list) = &self.devices
-            && !list.iter().any(|x| id.is_some_and(|i| Some(i.1) == hex(x)))
-        {
+        let class_ok = self
+            .class
+            .as_ref()
+            .is_none_or(|c| c.iter().any(|p| d.class.starts_with(&p.to_lowercase())));
+        let vendor_ok = self.vendor.is_none_or(|v| d.vendor == Some(v));
+        let device_ok = self
+            .device
+            .as_ref()
+            .is_none_or(|l| d.device.is_some_and(|x| l.contains(&x)));
+        let range_ok = self.device_ranges.as_ref().is_none_or(|rs| {
+            d.device
+                .is_some_and(|x| rs.iter().any(|[a, b]| x >= *a && x <= *b))
+        });
+        let compat_ok = self
+            .compatible
+            .as_ref()
+            .is_none_or(|cs| cs.iter().any(|c| d.compatible.contains(c)));
+        class_ok && vendor_ok && device_ok && range_ok && compat_ok
+    }
+
+    pub fn matches_machine(&self, r: &Report) -> bool {
+        if self.is_empty() {
             return false;
         }
-        if let Some(min) = self.device_min.as_deref().and_then(hex)
-            && !id.is_some_and(|i| i.1 >= min)
-        {
-            return false;
-        }
-        if let Some(max) = self.device_max.as_deref().and_then(hex)
-            && !id.is_some_and(|i| i.1 <= max)
-        {
-            return false;
-        }
-        if let Some(cl) = &self.class
-            && !cl.iter().any(|p| d.class.starts_with(&p.to_lowercase()))
-        {
-            return false;
-        }
-        if let Some(c) = &self.compatible
-            && !d
-                .compatible
-                .as_deref()
-                .is_some_and(|dc| c.iter().any(|g| glob(g, dc)))
-        {
-            return false;
-        }
-        // A rule that names nothing matches nothing.
-        self.vendor.is_some()
-            || self.devices.is_some()
-            || self.class.is_some()
-            || self.compatible.is_some()
+        let dmi = r.dmi.clone().unwrap_or_default();
+        let any_eq = |list: &Option<Vec<String>>, v: &str| {
+            list.as_ref().is_none_or(|l| l.iter().any(|x| x == v))
+        };
+        any_eq(&self.system_vendor, &dmi.vendor)
+            && any_eq(&self.product_name, &dmi.product)
+            && self.product_name_prefix.as_ref().is_none_or(|l| {
+                !dmi.product.is_empty() && l.iter().any(|p| dmi.product.starts_with(p.as_str()))
+            })
+            && any_eq(&self.board_name, &dmi.board)
+            && self
+                .chassis_type
+                .as_ref()
+                .is_none_or(|l| dmi.chassis.iter().any(|c| l.contains(c)))
+            && self
+                .has_device
+                .as_ref()
+                .is_none_or(|m| r.devices.iter().any(|d| m.matches_device(d)))
     }
 }
 
-/// A rule of `graphics.toml` or `accelerators.toml`.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct DeviceRule {
+pub struct Quirk {
+    pub reason: String,
+}
+
+/// A rule of one of the tables.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct Rule {
     pub id: String,
-    #[serde(default = "yes")]
+    /// What the rule installs, for people.
+    pub description: String,
+    pub priority: i64,
     pub free: bool,
     #[serde(default)]
-    pub priority: i32,
-    /// The device works only with this rule (it is applied even without the tickbox).
-    #[serde(default)]
     pub required: bool,
-    /// What the rule sets up, in a few words.
-    pub sets: String,
-    /// For a non-free rule: what is installed.
-    pub package: Option<String>,
-    #[serde(rename = "match")]
-    pub matches: DeviceMatch,
-}
-
-fn yes() -> bool {
-    true
-}
-
-/// What a platform rule matches, on the SMBIOS data and the PCI devices.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PlatformMatch {
-    /// Globs on the SMBIOS system manufacturer and product name.
-    pub vendor: Option<String>,
-    pub product: Option<String>,
-    /// Chassis types, lower case.
-    pub chassis: Option<Vec<String>>,
-    /// PCI ids `vendor:device`, hex; any of them present.
-    pub pci: Option<Vec<String>>,
-}
-
-/// A rule of `platforms.toml`: free and applied by the distribution.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PlatformRule {
-    pub id: String,
-    pub sets: String,
-    /// Why a quirk is needed.
-    pub reason: Option<String>,
-    /// The nixos-hardware module the rule imports, if any.
+    /// Graphics: the GPU is part of the CPU.
+    #[serde(default)]
+    pub integrated: bool,
+    /// Platforms: rules of one group compete; default: the id.
+    pub group: Option<String>,
+    /// Non-free rules: what is installed, for the tickbox.
+    pub installs: Option<String>,
     pub nixos_hardware: Option<String>,
+    #[serde(default)]
+    pub quirks: Vec<Quirk>,
     #[serde(rename = "match")]
-    pub matches: PlatformMatch,
+    pub matches: Match,
 }
 
-impl PlatformRule {
-    pub fn matches(&self, r: &Report) -> bool {
-        let m = &self.matches;
-        let dmi = r.dmi.clone().unwrap_or_default();
-        if m.vendor.is_none() && m.product.is_none() && m.chassis.is_none() && m.pci.is_none() {
-            return false;
-        }
-        if let Some(g) = &m.vendor
-            && !glob(g, &dmi.vendor)
-        {
-            return false;
-        }
-        if let Some(g) = &m.product
-            && !glob(g, &dmi.product)
-        {
-            return false;
-        }
-        if let Some(c) = &m.chassis
-            && !c.iter().any(|x| x.eq_ignore_ascii_case(&dmi.chassis))
-        {
-            return false;
-        }
-        if let Some(ids) = &m.pci
-            && !r
-                .devices
-                .iter()
-                .any(|d| ids.iter().any(|x| x.eq_ignore_ascii_case(&d.id())))
-        {
-            return false;
-        }
-        true
+impl Rule {
+    fn group(&self) -> &str {
+        self.group.as_deref().unwrap_or(&self.id)
+    }
+
+    /// What the tickbox message names for this rule.
+    pub fn installs_text(&self) -> String {
+        self.installs
+            .clone()
+            .unwrap_or_else(|| self.description.clone())
     }
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DeviceFile {
+struct Table {
     #[serde(default)]
-    rule: Vec<DeviceRule>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PlatformFile {
-    #[serde(default)]
-    rule: Vec<PlatformRule>,
+    rule: Vec<Rule>,
 }
 
 /// The three tables, and where they came from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rules {
-    pub graphics: Vec<DeviceRule>,
-    pub accelerators: Vec<DeviceRule>,
-    pub platforms: Vec<PlatformRule>,
+    pub graphics: Vec<Rule>,
+    pub accelerators: Vec<Rule>,
+    pub platforms: Vec<Rule>,
     pub source: String,
 }
 
-/// The test copies of the tables that ship with the installer, used when
-/// the distribution's tables are not found.
+/// Copies of the distribution's tables, used by the tests and by the dry
+/// run when `--hardware-rules` is not given.
 pub const BUILTIN: [(&str, &str); 3] = [
     (
         "graphics.toml",
@@ -412,28 +339,30 @@ pub const BUILTIN: [(&str, &str); 3] = [
 ];
 
 impl Rules {
-    /// Parses the three tables; `get` returns the text of a table by its file name.
+    /// Parses the three tables; `get` returns the text of a table by file name.
     pub fn parse(source: &str, get: &dyn Fn(&str) -> Result<String>) -> Result<Rules> {
-        let read = |f: &str| -> Result<String> { get(f) };
-        let bad = |f: &str, e: toml::de::Error| {
-            Error::Probe(format!("{source}/{f} could not be read: {e}"))
+        let table = |f: &str| -> Result<Vec<Rule>> {
+            let t: Table = toml::from_str(&get(f)?)
+                .map_err(|e| Error::Probe(format!("{source}/{f} could not be read: {e}")))?;
+            let mut seen = std::collections::BTreeSet::new();
+            if let Some(dup) = t.rule.iter().find(|r| !seen.insert(r.id.clone())) {
+                return Err(Error::Probe(format!(
+                    "{source}/{f}: the id {} is used twice",
+                    dup.id
+                )));
+            }
+            Ok(t.rule)
         };
-        let g: DeviceFile =
-            toml::from_str(&read("graphics.toml")?).map_err(|e| bad("graphics.toml", e))?;
-        let a: DeviceFile =
-            toml::from_str(&read("accelerators.toml")?).map_err(|e| bad("accelerators.toml", e))?;
-        let p: PlatformFile =
-            toml::from_str(&read("platforms.toml")?).map_err(|e| bad("platforms.toml", e))?;
         Ok(Rules {
-            graphics: g.rule,
-            accelerators: a.rule,
-            platforms: p.rule,
+            graphics: table("graphics.toml")?,
+            accelerators: table("accelerators.toml")?,
+            platforms: table("platforms.toml")?,
             source: source.to_string(),
         })
     }
 
     pub fn builtin() -> Result<Rules> {
-        Rules::parse("the installer's test copy", &|f| {
+        Rules::parse("the installer's copy of the distribution's tables", &|f| {
             BUILTIN
                 .iter()
                 .find(|(n, _)| *n == f)
@@ -450,231 +379,277 @@ impl Rules {
     }
 }
 
-/// The rules for one device.
+/// The rule that applies to a device or a platform group, and the non-free
+/// rules that would apply with proprietary drivers on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DevicePlan {
-    pub device: Device,
-    /// The rule that applies.
-    pub pick: Option<DeviceRule>,
-    /// The best non-free rule, when the pick is free and there is one.
-    pub nonfree: Option<DeviceRule>,
-    /// The best rule overall is required (the device works only with it).
-    pub required: bool,
+pub struct Entry {
+    pub device: Option<Device>,
+    pub group: Option<String>,
+    pub rule: Option<Rule>,
+    pub nonfree_available: Vec<Rule>,
+}
+
+/// The rule with the highest priority; the first in the table for a tie.
+fn best<'a>(rules: impl Iterator<Item = &'a Rule>) -> Option<&'a Rule> {
+    rules.fold(None, |acc: Option<&Rule>, r| match acc {
+        Some(a) if a.priority >= r.priority => Some(a),
+        _ => Some(r),
+    })
+}
+
+fn choose(nonfree: bool, matches: &[&Rule]) -> (Option<Rule>, Vec<Rule>) {
+    let allowed = |r: &Rule| r.free || r.required || nonfree;
+    let rule = best(matches.iter().copied().filter(|r| allowed(r)));
+    let available = matches
+        .iter()
+        .filter(|r| !allowed(r) && rule.is_none_or(|x| r.priority > x.priority))
+        .map(|r| (*r).clone())
+        .collect();
+    (rule.cloned(), available)
+}
+
+fn for_devices(report: &Report, nonfree: bool, table: &[Rule]) -> Vec<Entry> {
+    report
+        .devices
+        .iter()
+        .filter_map(|d| {
+            let matches: Vec<&Rule> = table
+                .iter()
+                .filter(|r| r.matches.matches_device(d))
+                .collect();
+            if matches.is_empty() {
+                return None;
+            }
+            let (rule, nonfree_available) = choose(nonfree, &matches);
+            Some(Entry {
+                device: Some(d.clone()),
+                group: None,
+                rule,
+                nonfree_available,
+            })
+        })
+        .collect()
+}
+
+fn for_machine(report: &Report, nonfree: bool, table: &[Rule]) -> Vec<Entry> {
+    let mut groups: BTreeMap<String, Vec<&Rule>> = BTreeMap::new();
+    for r in table.iter().filter(|r| r.matches.matches_machine(report)) {
+        groups.entry(r.group().to_string()).or_default().push(r);
+    }
+    groups
+        .into_iter()
+        .map(|(group, matches)| {
+            let (rule, nonfree_available) = choose(nonfree, &matches);
+            Entry {
+                device: None,
+                group: Some(group),
+                rule,
+                nonfree_available,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Plan {
-    pub devices: Vec<DevicePlan>,
-    /// A display GPU with a non-free rule and another display GPU: PRIME offload.
-    pub hybrid: bool,
-    /// The device a non-free rule is offered for, if any.
-    pub offered: Option<usize>,
+    pub graphics: Vec<Entry>,
+    pub accelerators: Vec<Entry>,
+    pub platforms: Vec<Entry>,
+    /// Display devices no graphics rule matches.
+    pub unmatched_displays: Vec<Device>,
+    /// A non-free rule matches something, so the tickbox is offered.
+    pub offered: bool,
+    /// A rule that applies is required and not free (it applies without the tickbox).
     pub required: bool,
-    pub platforms: Vec<PlatformRule>,
+    /// What the proprietary drivers install, for the tickbox message.
+    pub installs: Vec<String>,
+    /// A non-free GPU rule and an integrated GPU rule both apply: PRIME offload.
+    pub hybrid: bool,
 }
 
 impl Plan {
     /// Whether the proprietary drivers are on: the tickbox, or a required rule.
     pub fn nonfree_on(&self, ticked: bool) -> bool {
-        self.required || (ticked && self.offered.is_some())
+        self.required || (ticked && self.offered)
     }
 
-    /// What the non-free rules install, for the tickbox message.
-    pub fn nonfree_packages(&self) -> Vec<String> {
-        self.devices
-            .iter()
-            .filter_map(|d| d.nonfree.as_ref().or(d.pick.as_ref().filter(|p| !p.free)))
-            .map(|r| r.package.clone().unwrap_or_else(|| r.id.clone()))
-            .collect()
+    /// The device entries, graphics first.
+    pub fn devices(&self) -> impl Iterator<Item = &Entry> {
+        self.graphics.iter().chain(&self.accelerators)
     }
 }
 
 pub fn plan(report: &Report, rules: &Rules, ticked: bool) -> Plan {
-    let mut out = Plan::default();
-    for d in &report.devices {
-        let table = if d.kind == DevKind::Gpu {
-            &rules.graphics
-        } else {
-            &rules.accelerators
-        };
-        let mut cands: Vec<&DeviceRule> = table.iter().filter(|r| r.matches.matches(d)).collect();
-        cands.sort_by_key(|r| std::cmp::Reverse(r.priority));
-        let best = cands.first().copied();
-        let free_best = cands.iter().copied().find(|r| r.free);
-        let required = best.is_some_and(|r| r.required);
-        let nonfree_avail = cands.iter().copied().find(|r| !r.free);
-        out.required |= required;
-        out.devices.push(DevicePlan {
-            device: d.clone(),
-            pick: None,
-            nonfree: nonfree_avail.cloned(),
-            required,
-        });
-        if let Some(last) = out.devices.last_mut() {
-            last.pick = match best {
-                Some(b) if b.free || b.required => Some(b.clone()),
-                Some(_) => free_best.cloned(),
-                None => None,
-            };
-        }
-    }
-    let on = out.required || ticked;
-    for dp in &mut out.devices {
-        if on && let Some(nf) = &dp.nonfree {
-            dp.pick = Some(nf.clone());
-        }
-    }
-    out.offered = out.devices.iter().position(|d| d.nonfree.is_some());
-    let displays: Vec<&DevicePlan> = out
+    let select = |nonfree: bool| {
+        (
+            for_devices(report, nonfree, &rules.graphics),
+            for_devices(report, nonfree, &rules.accelerators),
+            for_machine(report, nonfree, &rules.platforms),
+        )
+    };
+    let (g0, a0, p0) = select(false);
+    let all0: Vec<&Entry> = g0.iter().chain(&a0).chain(&p0).collect();
+    let offered = all0.iter().any(|e| !e.nonfree_available.is_empty());
+    let required = all0
+        .iter()
+        .any(|e| e.rule.as_ref().is_some_and(|r| r.required && !r.free));
+    let mut installs: Vec<String> = all0
+        .iter()
+        .flat_map(|e| e.nonfree_available.first().map(Rule::installs_text))
+        .collect();
+    installs.dedup();
+    let (graphics, accelerators, platforms) = select(ticked);
+    let hybrid = graphics
+        .iter()
+        .filter_map(|e| e.rule.as_ref())
+        .any(|r| !r.free)
+        && graphics
+            .iter()
+            .filter_map(|e| e.rule.as_ref())
+            .any(|r| r.integrated);
+    let unmatched_displays = report
         .devices
         .iter()
-        .filter(|d| d.device.is_display())
-        .collect();
-    out.hybrid = displays.len() > 1
-        && displays
-            .iter()
-            .any(|d| d.pick.as_ref().is_some_and(|p| !p.free))
-        && displays
-            .iter()
-            .any(|d| d.pick.as_ref().is_some_and(|p| p.free));
-    out.platforms = rules
-        .platforms
-        .iter()
-        .filter(|r| r.matches(report))
+        .filter(|d| d.is_display() && !graphics.iter().any(|e| e.device.as_ref() == Some(d)))
         .cloned()
         .collect();
-    out
+    Plan {
+        graphics,
+        accelerators,
+        platforms,
+        unmatched_displays,
+        offered,
+        required,
+        installs,
+        hybrid,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn gpu(id: (u16, u16), class: &str, drv: &str) -> Device {
-        Device {
-            kind: if class.starts_with("03") {
-                DevKind::Gpu
-            } else {
-                DevKind::Npu
-            },
-            name: "Test".into(),
-            pci: Some(id),
-            compatible: None,
-            class: class.into(),
-            slot: "0000:01:00.0".into(),
-            driver: drv.into(),
-        }
+    /// The example reports of the distribution's checks.
+    fn report(name: &str) -> Report {
+        let text = match name {
+            "desktop" => include_str!("../../data/reports/desktop-nvidia-amd.json"),
+            "rog" => include_str!("../../data/reports/rog-flow-strix-halo.json"),
+            "snapdragon" => include_str!("../../data/reports/snapdragon.json"),
+            _ => include_str!("../../data/reports/laptop-intel-npu.json"),
+        };
+        parse_facter(text).unwrap()
+    }
+
+    fn ids(es: &[Entry]) -> Vec<String> {
+        es.iter()
+            .filter_map(|e| e.rule.as_ref().map(|r| r.id.clone()))
+            .collect()
     }
 
     #[test]
-    fn a_facter_report_gives_gpus_and_the_model() {
-        let json = r#"{"version":1,"hardware":{
-            "graphics_card":[{"vendor":{"name":"nVidia Corporation","value":4318},"device":{"name":"AD103 [GeForce RTX 4080]","value":9988},
-              "base_class":{"value":3},"sub_class":{"value":0},"sysfs_bus_id":"0000:01:00.0","driver":"nouveau"}],
-            "unknown":[{"vendor":{"value":4130},"device":{"value":6128},"base_class":{"value":17},"sub_class":{"value":128},"sysfs_bus_id":"0000:c5:00.1","driver":"amdxdna"},
-                       {"base_class":{"value":2},"sysfs_bus_id":"0000:02:00.0"}]},
-            "smbios":{"system":{"manufacturer":"ASUSTeK COMPUTER INC.","product":"ROG Flow Z13 GZ302EA"},"chassis":{"chassis_type":{"name":"Tablet","value":30}}}}"#;
-        let r = parse_facter(json).unwrap();
-        assert_eq!(r.devices.len(), 2);
-        let g = r.devices.iter().find(|d| d.kind == DevKind::Gpu).unwrap();
-        assert_eq!(g.id(), "10de:2704");
-        assert_eq!(g.class, "0300");
-        assert!(g.name.starts_with("nVidia Corporation"));
-        let n = r.devices.iter().find(|d| d.kind == DevKind::Npu).unwrap();
-        assert_eq!(n.id(), "1022:17f0");
-        assert_eq!(n.class, "1180");
-        assert_eq!(r.dmi.as_ref().unwrap().chassis, "tablet");
+    fn the_distribution_tables_parse() {
+        let r = Rules::builtin().unwrap();
+        assert!(!r.graphics.is_empty() && !r.accelerators.is_empty() && !r.platforms.is_empty());
+        assert!(r.graphics.iter().any(|x| x.required && !x.free));
+    }
+
+    #[test]
+    fn reports_list_each_device_once_with_its_class_and_compatibles() {
+        let d = report("desktop");
+        assert_eq!(d.devices.iter().filter(|x| x.is_display()).count(), 2);
+        let s = report("snapdragon");
+        assert!(
+            s.devices
+                .iter()
+                .any(|x| x.compatible.contains(&"qcom,adreno".to_string()))
+        );
+        assert_eq!(
+            compatibles("of:NgpuT(null)Cqcom,adreno-43050c01Cqcom,adreno"),
+            vec!["qcom,adreno-43050c01", "qcom,adreno"]
+        );
+        assert!(compatibles("pci:v000010DE").is_empty());
+        assert_eq!(report("rog").dmi.unwrap().chassis, vec![32]);
         assert!(parse_facter("{}").is_err());
     }
 
     #[test]
-    fn the_builtin_tables_parse_and_choose_free_drivers_unless_ticked() {
+    fn free_drivers_unless_ticked_and_prime_offload_with_both() {
         let rules = Rules::builtin().unwrap();
-        let report = Report {
-            devices: vec![
-                gpu((0x10de, 0x2704), "0300", "nouveau"),
-                gpu((0x1002, 0x13c0), "0300", "amdgpu"),
-            ],
-            dmi: None,
-            json: String::new(),
-        };
-        let free = plan(&report, &rules, false);
-        assert!(free.offered.is_some());
-        assert!(!free.required);
+        let free = plan(&report("desktop"), &rules, false);
+        assert!(free.offered && !free.required);
         assert!(
-            free.devices
+            free.graphics
                 .iter()
-                .all(|d| d.pick.as_ref().is_some_and(|p| p.free))
+                .all(|e| e.rule.as_ref().is_some_and(|r| r.free))
         );
-        assert!(!free.hybrid);
-        let nonfree = plan(&report, &rules, true);
+        assert!(!free.installs.is_empty());
+        let on = plan(&report("desktop"), &rules, true);
         assert!(
-            nonfree
-                .devices
+            on.graphics
                 .iter()
-                .any(|d| d.pick.as_ref().is_some_and(|p| !p.free))
+                .any(|e| e.rule.as_ref().is_some_and(|r| !r.free))
         );
-        assert!(nonfree.hybrid);
-        assert!(!nonfree.nonfree_packages().is_empty());
+        let laptop = plan(&report("laptop"), &rules, true);
+        assert!(laptop.hybrid);
+        assert!(ids(&laptop.accelerators).contains(&"intel-npu".to_string()));
     }
 
     #[test]
-    fn a_required_rule_is_on_without_the_tickbox() {
+    fn platform_rules_and_devicetree_rules_match() {
         let rules = Rules::builtin().unwrap();
-        let report = Report {
-            devices: vec![gpu((0x10de, 0x2e12), "0302", "none")],
-            dmi: None,
-            json: String::new(),
-        };
-        let p = plan(&report, &rules, false);
-        assert!(p.required);
-        assert!(p.nonfree_on(false));
-        assert!(p.devices[0].pick.as_ref().is_some_and(|r| !r.free));
+        let rog = plan(&report("rog"), &rules, false);
+        let p = ids(&rog.platforms);
+        assert!(
+            p.contains(&"asus-rog".to_string()) && p.contains(&"tablet".to_string()),
+            "{p:?}"
+        );
+        assert!(
+            rog.platforms
+                .iter()
+                .any(|e| e.rule.as_ref().is_some_and(|r| !r.quirks.is_empty()))
+        );
+        let sd = plan(&report("snapdragon"), &rules, false);
+        assert!(ids(&sd.graphics).contains(&"freedreno".to_string()));
+        assert!(sd.offered);
     }
 
     #[test]
-    fn platform_rules_match_the_model_from_the_table() {
+    fn a_required_rule_applies_without_the_tickbox() {
         let rules = Rules::builtin().unwrap();
-        let report = Report {
-            devices: vec![gpu((0x1002, 0x1586), "0300", "amdgpu")],
-            dmi: Some(Dmi {
-                vendor: "ASUSTeK COMPUTER INC.".into(),
-                product: "ROG Flow Z13 GZ302EA".into(),
-                chassis: "tablet".into(),
-            }),
-            json: String::new(),
-        };
-        let ids: Vec<String> = plan(&report, &rules, false)
-            .platforms
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        assert!(ids.len() >= 3, "{ids:?}");
-        let plain = Report {
-            devices: vec![],
-            dmi: Some(Dmi {
-                vendor: "Dell Inc.".into(),
-                product: "OptiPlex".into(),
-                chassis: "desktop".into(),
-            }),
-            json: String::new(),
-        };
-        assert!(plan(&plain, &rules, false).platforms.is_empty());
+        let json = r#"{"hardware":{"graphics_card":[{"index":1,"base_class":{"value":3},"sub_class":{"value":2},
+            "vendor":{"value":4318},"device":{"value":11794},"sysfs_bus_id":"000f:01:00.0"}]},"smbios":{}}"#;
+        let p = plan(&parse_facter(json).unwrap(), &rules, false);
+        assert!(p.required && p.nonfree_on(false));
+        assert!(
+            p.graphics
+                .iter()
+                .all(|e| e.rule.as_ref().is_some_and(|r| !r.free))
+        );
     }
 
     #[test]
-    fn globs_and_unknown_keys() {
-        assert!(glob("*ROG*", "ROG Flow Z13"));
-        assert!(glob("ASUSTeK*", "ASUSTeK COMPUTER INC."));
-        assert!(!glob("*GZ302*", "GZ301"));
-        assert!(glob("qcom,adreno*", "qcom,adreno-43050c01"));
-        let bad = Rules::parse("t", &|f| {
+    fn unknown_keys_are_ignored_and_wrong_types_rejected() {
+        let rule = |extra: &str| {
+            Rules::parse("t", &|f| {
+                Ok(if f == "graphics.toml" {
+                    format!(
+                        "[[rule]]\nid='x'\ndescription='y'\npriority=1\nfree=true\n{extra}\n[rule.match]\nvendor=0x10de\n"
+                    )
+                } else {
+                    String::new()
+                })
+            })
+        };
+        assert!(rule("settings = { a = 1 }\nnew_key = 'ok'").is_ok());
+        assert!(rule("priority2 = 3").is_ok());
+        assert!(rule("required = 'yes'").is_err());
+        let dup = Rules::parse("t", &|f| {
             Ok(if f == "graphics.toml" {
-                "[[rule]]\nid='x'\nsets='y'\nmatch={vendor='10de'}\nnew_key=1\n".into()
+                "[[rule]]\nid='x'\ndescription='y'\npriority=1\nfree=true\nmatch={vendor=1}\n[[rule]]\nid='x'\ndescription='y'\npriority=1\nfree=true\nmatch={vendor=1}\n".into()
             } else {
                 String::new()
             })
         });
-        assert!(bad.is_err());
+        assert!(dup.is_err());
     }
 }

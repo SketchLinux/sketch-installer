@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "system": "aarch64-linux",
+  "hardware": {
+    "cpu": [
+      {
+        "vendor_name": "Qualcomm"
+      }
+    ],
+    "unknown": [
+      {
+        "index": 50,
+        "sysfs_id": "/devices/platform/soc@0/3d00000.gpu",
+        "module_alias": "of:NgpuT(null)Cqcom,adreno-43050c01Cqcom,adreno",
+        "driver_modules": [
+          "msm"
+        ]
+      },
+      {
+        "index": 51,
+        "sysfs_id": "/devices/platform/soc@0/remoteproc@32300000.fastrpc",
+        "module_alias": "of:NfastrpcT(null)Cqcom,fastrpc",
+        "driver_modules": [
+          "fastrpc"
+        ]
+      }
+    ]
+  },
+  "smbios": {
+    "system": {
+      "manufacturer": "Example Corp",
+      "product": "Example Snapdragon Laptop",
+      "version": ""
+    },
+    "board": {
+      "manufacturer": "Example Corp",
+      "product": "Example Board",
+      "version": ""
+    },
+    "chassis": [
+      {
+        "chassis_type": {
+          "hex": "000a",
+          "value": 10
+        }
+      }
+    ]
+  }
+}

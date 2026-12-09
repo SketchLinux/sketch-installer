@@ -1,29 +1,77 @@
-# Test copy of the distribution's hardware/platforms.toml. Platform rules
-# are free and applied automatically; they need no tickbox.
-#
-# Each [[rule]]: id, sets, reason (for quirks), nixos_hardware (a module of
-# nixos-hardware), and match, where every key that is set must match:
-# vendor and product (globs on SMBIOS), chassis (types, lower case),
-# pci (vendor:device ids, any present).
+# Rules for whole machines, matched on the SMBIOS data of the report. The
+# format is in README.md in this directory. In each group, the matching rule
+# with the highest priority applies; the rules of different groups all apply.
+
+# --- Models with a module in nixos-hardware ---
+
+[[rule]]
+id = "framework-desktop-ai-max-300"
+description = "The nixos-hardware module of the Framework Desktop (AMD Ryzen AI Max 300 Series)."
+group = "model"
+priority = 50
+free = true
+nixos_hardware = "framework-desktop-amd-ai-max-300-series"
+[rule.match]
+system_vendor = ["Framework"]
+product_name = ["Desktop (AMD Ryzen AI Max 300 Series)"]
+
+[[rule]]
+id = "framework-13-ai-300"
+description = "The nixos-hardware module of the Framework Laptop 13 (AMD Ryzen AI 300 Series)."
+group = "model"
+priority = 50
+free = true
+nixos_hardware = "framework-amd-ai-300-series"
+[rule.match]
+system_vendor = ["Framework"]
+product_name = ["Laptop 13 (AMD Ryzen AI 300 Series)"]
+
+# --- Vendors ---
 
 [[rule]]
 id = "asus-rog"
-sets = "asusd + supergfxd · fan curves and charge limit (asusctl)"
-match = { vendor = "ASUSTeK*", product = "*ROG*" }
+description = "asusd (fan curves, charge limit and keyboard lights with asusctl) and supergfxd (GPU modes) for ASUS ROG laptops."
+group = "vendor"
+priority = 50
+free = true
+[rule.match]
+system_vendor = ["ASUSTeK COMPUTER INC."]
+product_name_prefix = ["ROG "]
+[rule.settings]
+services.asusd.enable = true
+services.supergfxd.enable = true
 
-[[rule]]
-id = "nixos-hardware: asus/flow/gz302"
-sets = "the community module for this model"
-nixos_hardware = "asus-flow-gz302"
-match = { vendor = "ASUSTeK*", product = "*GZ302*" }
+# --- Chassis ---
 
 [[rule]]
 id = "tablet"
-sets = "rotation and light sensors (iio-sensor-proxy)"
-match = { chassis = ["tablet", "convertible", "detachable"] }
+description = "iio-sensor-proxy, for the accelerometer and the light sensor of tablets and convertibles."
+group = "chassis"
+priority = 50
+free = true
+[rule.match]
+chassis_type = [
+  30, # Tablet
+  31, # Convertible
+  32, # Detachable
+]
+[rule.settings]
+hardware.sensor.iio.enable = true
+
+# --- Quirks ---
 
 [[rule]]
-id = "quirk: strix-halo-display"
-sets = "amdgpu display flicker workaround (kernel parameters)"
-reason = "Panel self refresh makes the internal display flicker on Strix Halo."
-match = { pci = ["1002:1586"] }
+id = "strix-halo-panel"
+description = "Display settings for the internal panel of Strix Halo laptops and tablets."
+group = "strix-halo-panel"
+priority = 50
+free = true
+[rule.match]
+chassis_type = [9, 10, 14, 30, 31, 32]
+[rule.match.has_device]
+vendor = 0x1002
+device = [0x1586]
+[[rule.quirks]]
+reason = "The internal display flickers with PSR-SU (0x200) and Panel Replay (0x400); this turns both off."
+[rule.quirks.settings]
+boot.kernelParams = ["amdgpu.dcdebugmask=0x600"]
