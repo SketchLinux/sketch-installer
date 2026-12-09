@@ -25,7 +25,7 @@ Nothing is written to any disk.
 | `--example` | Fill in the example values of the design review. |
 | `--stick-log-dir DIR` | A writable directory on the stick; the log is copied there when the install fails. |
 | `--terminal CMD…` | The terminal the rail opens (default `foot`). |
-| `--helper CMD…` | How the root helper is started (default `sudo -n sketch-installer-helper`). |
+| `--helper CMD…` | How the root helper is started (default `sudo -n` with the helper of the same package, by its full path). |
 | `--hardware-rules DIR` | The distribution's hardware tables. |
 | `--signin-browser CMD` | The program that shows a cloud provider's sign-in page, limited to the hosts given with `--allow`. |
 | `--inject-fault N` | Make operation N of the dry run fail, to see the failure screen. |
@@ -80,9 +80,10 @@ Nothing is written to any disk.
 ## What the live image provides
 
 The installer runs as the live image's ordinary user. It starts the helper
-with `sudo -n sketch-installer-helper` (change it with `--helper`); the image
-allows that one program, and nothing else, to run as root without a
-password. The package's `sketchFlake` argument (default `sketch`, the flake
+of its own package with `sudo -n <package>/bin/sketch-installer-helper`
+(change it with `--helper`); the image allows that one program, and nothing
+else, to run as root without a password, so every root step goes through the
+helper, the hardware report included. The package's `sketchFlake` argument (default `sketch`, the flake
 registered on the image) names the distribution flake the helper builds
 with. The helper needs `nix`, `nixos-install`,
 `nixos-enter`, `nixos-facter`, `zfs`/`zpool` matching the live kernel,

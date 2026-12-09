@@ -1,4 +1,4 @@
-Copies from SketchLinux/sketch, branch `dev` (commit 578d529):
+Copies from SketchLinux/sketch, branch `dev` (commit 6ce35cc):
 
 - `hardware/*.toml`: the distribution's hardware tables. The installer reads the real ones with
   `--hardware-rules <sketch>/hardware`; these copies are for the tests and the dry run.

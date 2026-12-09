@@ -3,14 +3,15 @@
 
 # --- NVIDIA ---
 
+# No nvidia_package: the module of the platform (for example nixos-dgx-spark)
+# chooses the driver version; without one, the default of nixpkgs applies.
 [[rule]]
 id = "nvidia-gb10"
 free = false
 required = true
 priority = 100
 sets = "NVIDIA open kernel modules and driver"
-package = "NVIDIA driver, production branch (open kernel modules, NVIDIA user-space libraries)"
-nvidia_package = "production"
+package = "NVIDIA driver (open kernel modules, NVIDIA user-space libraries), in the version of the DGX Spark module or of nixpkgs"
 match = { vendor = "10de", devices = ["2e12"] }
 [rule.settings]
 services.xserver.videoDrivers = ["nvidia"]

@@ -86,9 +86,11 @@ struct Args {
     hardware_rules: Option<PathBuf>,
     /// How the root helper is started, with its arguments. The screens run
     /// as an ordinary user; disks, the pool and the new system are changed
-    /// only by this helper.
-    #[arg(long, num_args = 1.., default_values = ["sudo", "-n", "sketch-installer-helper"])]
-    helper: Vec<String>,
+    /// only by this helper. Default: `sudo -n` with the helper next to this
+    /// program, by its full path, which is what the live image's sudo rule
+    /// names.
+    #[arg(long, num_args = 1..)]
+    helper: Option<Vec<String>>,
     /// The terminal to open, with its arguments.
     #[arg(long, num_args = 1.., default_values = ["foot"])]
     terminal: Vec<String>,
@@ -134,6 +136,7 @@ fn start(s: &str) -> Result<Start, String> {
 
 fn main() -> std::process::ExitCode {
     let args = Args::parse();
+    let helper = args.helper.clone().unwrap_or_else(default_helper);
     let start = match start(&args.start) {
         Ok(s) => s,
         Err(e) => {
@@ -176,7 +179,7 @@ fn main() -> std::process::ExitCode {
         None => Arc::new(Live {
             log: log.clone(),
             installer_device: args.installer_device.clone(),
-            helper: args.helper.clone(),
+            helper: helper.clone(),
         }),
     };
     let backend: Arc<dyn Backend> = if args.erase_disks {
@@ -186,7 +189,7 @@ fn main() -> std::process::ExitCode {
                 scratch: PathBuf::from("/tmp/sketch-installer"),
                 path: None,
             },
-            args.helper.clone(),
+            helper.clone(),
         ))
     } else {
         let sim = Sim::dry_run(!args.fast);
@@ -245,6 +248,20 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// `sudo -n <this program's directory>/sketch-installer-helper`: the helper
+/// of the same package, by the full path the live image allows.
+fn default_helper() -> Vec<String> {
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("sketch-installer-helper")))
+        .filter(|p| p.exists())
+        .map_or_else(
+            || "sketch-installer-helper".to_string(),
+            |p| p.display().to_string(),
+        );
+    vec!["sudo".into(), "-n".into(), path]
 }
 
 /// Saves what went wrong to the log and leaves a crash report, so that the
