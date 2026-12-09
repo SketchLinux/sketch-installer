@@ -2753,7 +2753,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 [[package]]
 name = "sketch-draw"
 version = "0.1.0"
-source = "git+https://github.com/SketchLinux/sketch-control-panel?rev=b11393aa9722aee176e7bddf31f61c2e03a92011#b11393aa9722aee176e7bddf31f61c2e03a92011"
+source = "git+https://github.com/SketchLinux/sketch-control-panel?rev=2ec50d43596af2f771676cb68f20a6a88248d38f#2ec50d43596af2f771676cb68f20a6a88248d38f"
 dependencies = [
  "iced",
  "zbus",
