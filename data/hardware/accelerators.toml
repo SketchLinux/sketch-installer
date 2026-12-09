@@ -1,53 +1,45 @@
-# Rules for NPUs and other accelerators. The format is in README.md in this
-# directory. Each device gets the matching rule with the highest priority.
+# Rules for NPUs: PCI base classes 11 and 12, and devicetree NPUs. The
+# format is in README.md in this directory.
 
 [[rule]]
 id = "amd-xdna"
-description = "amdxdna, the kernel driver of the AMD XDNA NPU (Ryzen AI). Its firmware is in linux-firmware."
 priority = 50
-free = true
-[rule.match]
-vendor = 0x1022
-device = [
-  0x1502, # Phoenix, Hawk Point
-  0x17f0, # Strix Point, Krackan, Strix Halo
-]
+sets = "amdxdna (firmware from linux-firmware)"
+match = { vendor = "1022", devices = [
+  "1502", # Phoenix, Hawk Point
+  "17f0", # Strix Point, Krackan, Strix Halo
+] }
 [rule.settings]
 boot.kernelModules = ["amdxdna"]
 
 [[rule]]
 id = "intel-npu"
-description = "intel_vpu, the firmware and the Level Zero driver of the Intel NPU (Core Ultra)."
 priority = 50
-free = true
-[rule.match]
-vendor = 0x8086
-device = [
-  0x7d1d, # Meteor Lake
-  0xad1d, # Arrow Lake
-  0x643e, # Lunar Lake
-  0xb03e, # Panther Lake
-]
+sets = "intel_vpu, NPU firmware, Level Zero driver"
+match = { vendor = "8086", devices = [
+  "7d1d", # Meteor Lake
+  "ad1d", # Arrow Lake
+  "643e", # Lunar Lake
+  "b03e", # Panther Lake
+] }
 [rule.settings]
 boot.kernelModules = ["intel_vpu"]
 hardware.cpu.intel.npu.enable = true
 
 [[rule]]
 id = "qcom-fastrpc"
-description = "fastrpc, the kernel driver for the Qualcomm Hexagon DSPs."
 priority = 50
-free = true
-[rule.match]
-compatible = ["qcom,fastrpc"]
+sets = "fastrpc kernel driver"
+match = { compatible = ["qcom,fastrpc"] }
 [rule.settings]
 boot.kernelModules = ["fastrpc"]
 
 [[rule]]
 id = "qcom-ai-runtime"
-description = "fastrpc and the proprietary Qualcomm AI Engine Direct runtime for the Hexagon NPU. nixpkgs does not have the runtime yet, so this rule loads only fastrpc."
-priority = 60
 free = false
-[rule.match]
-compatible = ["qcom,fastrpc"]
+priority = 60
+sets = "fastrpc kernel driver (runtime not packaged yet)"
+package = "Nothing more than the free rule: nixpkgs does not package the proprietary Qualcomm AI Engine runtime yet, so only the fastrpc kernel driver is loaded"
+match = { compatible = ["qcom,fastrpc"] }
 [rule.settings]
 boot.kernelModules = ["fastrpc"]

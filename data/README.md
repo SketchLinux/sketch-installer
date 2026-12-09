@@ -1,4 +1,4 @@
-Copies from SketchLinux/sketch, branch `claude/hardware-rules` (commit 7639f81):
+Copies from SketchLinux/sketch, branch `claude/hardware-rules` (commit d342ca3):
 
 - `hardware/*.toml`: the distribution's hardware tables. The installer reads the real ones with
   `--hardware-rules <sketch>/hardware`; these copies are for the tests and the dry run.

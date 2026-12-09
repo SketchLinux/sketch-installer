@@ -1381,13 +1381,14 @@ fn kernel_sheet(app: &App) -> El<'_> {
             text(m.platform_name.clone()).size(14.5).into(),
         ));
     let plan = app.hw_plan();
-    if let Some(dmi) = app.hardware.get().and_then(|r| r.dmi.clone()) {
-        table = table.push(mrow(
-            "Model",
-            text(format!("{} · {}", dmi.vendor, dmi.product))
-                .size(14.5)
-                .into(),
-        ));
+    if let Some(dmi) = app.hardware.get().and_then(|r| r.dmi.clone())
+        && !(dmi.vendor.is_empty() && dmi.product.is_empty())
+    {
+        let mut model = format!("{} · {}", dmi.vendor, dmi.product);
+        if !dmi.chassis.is_empty() {
+            model.push_str(&format!(" · {}", dmi.chassis.join(", ")));
+        }
+        table = table.push(mrow("Model", text(model).size(14.5).into()));
     }
     if let Some(p) = &plan
         && !p.platforms.is_empty()
@@ -1398,6 +1399,14 @@ fn kernel_sheet(app: &App) -> El<'_> {
                     .spacing(6)
                     .align_y(Alignment::Center),
             );
+            if let Some(module) = &r.nixos_hardware {
+                col = col.push(style::label(
+                    format!("nixos-hardware: {module}"),
+                    11.0,
+                    FIG,
+                    c.ink2,
+                ));
+            }
             if let Some(why) = &r.reason {
                 col = col.push(style::label(why.clone(), 11.0, FIG, c.ink2));
             }
@@ -1600,7 +1609,11 @@ fn graphics<'a>(app: &App, plan: Option<&hw::Plan>) -> El<'a> {
     };
     let mut rows = Column::new();
     for d in &plan.devices {
-        let kind = if d.device.is_display() { "GPU" } else { "NPU" };
+        let kind = if d.kind == hw::DevKind::Gpu {
+            "GPU"
+        } else {
+            "NPU"
+        };
         let rule: El<'_> = match &d.pick {
             Some(r) => {
                 let mut cc = Column::new()
