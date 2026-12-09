@@ -1,9 +1,10 @@
-//! The installer's screens: the film, the seven sheets, and the recovery
-//! sheet. The screens only show and collect; everything that acts on the
+//! The installer's screens: the opening film, the seven sheets, and the
+//! recovery sheet. The screens only show and collect; everything that acts on the
 //! machine goes through the backend, on threads, never in the UI loop.
 
 pub mod film;
 pub mod frame;
+pub mod opening;
 pub mod plot;
 pub mod sheets;
 pub mod style;
@@ -48,7 +49,8 @@ pub const CRASH_FILE: &str = "/tmp/sketch-installer/crash.txt";
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Start {
     Film,
-    Still(Content),
+    /// The opening film held at one moment.
+    Still(opening::Key),
     Sheet(Sheet),
     /// The dry-run install with the example values, started at once.
     Install,
@@ -290,6 +292,8 @@ pub struct App {
     pub cfg: Config,
     pub c: Colors,
     pub screen: Screen,
+    /// The opening film, while it plays.
+    pub film: Option<Film>,
     pub now: Instant,
     pub film_start: Instant,
     pub choices: Choices,
@@ -318,10 +322,16 @@ pub struct App {
     auto_install: bool,
 }
 
+/// The opening film, played over the whole window before the first sheet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Film {
+    Playing,
+    /// Held at one moment, for review.
+    Still(opening::Key),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Screen {
-    Film,
-    Still(Content),
     Sheet(Sheet),
     Recovery(String),
 }
@@ -350,10 +360,14 @@ impl App {
     pub fn new(cfg: Config) -> (Self, Task<Message>) {
         let screen = match (&cfg.crash, cfg.start) {
             (Some(what), _) => Screen::Recovery(what.clone()),
-            (None, Start::Film) => Screen::Film,
-            (None, Start::Still(c)) => Screen::Still(c),
+            (None, Start::Film | Start::Still(_)) => Screen::Sheet(Sheet::Operator),
             (None, Start::Sheet(s)) => Screen::Sheet(s),
             (None, Start::Install) => Screen::Sheet(Sheet::Review),
+        };
+        let film = match (&cfg.crash, cfg.start) {
+            (None, Start::Film) => Some(Film::Playing),
+            (None, Start::Still(k)) => Some(Film::Still(k)),
+            _ => None,
         };
         let mut choices = Choices::default();
         let auto_install = cfg.start == Start::Install && cfg.backend.mode() != Mode::Real;
@@ -373,6 +387,7 @@ impl App {
         let app = Self {
             c: Colors::new(cfg.dark.unwrap_or(false)),
             screen,
+            film,
             now: Instant::now(),
             film_start: Instant::now(),
             choices,
@@ -466,7 +481,7 @@ impl App {
         if self.cfg.dark.is_none() {
             subs.push(Subscription::run(sketch_draw::appearance::dark_mode).map(Message::Dark));
         }
-        let animating = matches!(self.screen, Screen::Film)
+        let animating = self.film == Some(Film::Playing)
             || self.install.as_ref().is_some_and(|r| {
                 r.outcome.is_none() || r.finale.is_some_and(|(t0, _)| r.ms(self.now) - t0 < 6000.0)
             });
@@ -515,7 +530,7 @@ impl App {
             Message::Frame(now) => {
                 self.now = now;
                 self.drain();
-                if self.screen == Screen::Film && self.film_ms() >= film::TOTAL {
+                if self.film == Some(Film::Playing) && self.film_ms() >= opening::TOTAL {
                     self.show_installer();
                 }
             }
@@ -525,7 +540,7 @@ impl App {
                 key: Key::Named(Named::Escape),
                 ..
             }) => {
-                if matches!(self.screen, Screen::Film | Screen::Still(_)) {
+                if self.film.is_some() {
                     self.show_installer();
                 }
                 self.power_menu = false;
@@ -534,7 +549,7 @@ impl App {
             Message::SkipFilm => self.show_installer(),
             Message::ReplayFilm => {
                 if self.install.is_none() {
-                    self.screen = Screen::Film;
+                    self.film = Some(Film::Playing);
                     self.film_start = Instant::now();
                     self.now = self.film_start;
                 }
@@ -770,6 +785,7 @@ impl App {
     }
 
     fn show_installer(&mut self) {
+        self.film = None;
         if self.install.is_some() {
             self.screen = Screen::Sheet(Sheet::Install);
         } else {
@@ -1147,8 +1163,43 @@ impl App {
         }
     }
 
-    /// The whole screen: the sheet behind, the rail and the current view in front.
+    /// The whole screen: the opening film while it plays, else the sheets.
     fn layout(&self) -> Element<'_, Message> {
+        let Some(f) = self.film else {
+            return self.sheets();
+        };
+        let t = match f {
+            Film::Playing => self.film_ms(),
+            Film::Still(k) => k.ms(),
+        };
+        let canvas = canvas(opening::Film { t, ink: self.c.pen })
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if t >= opening::HAND {
+            // At the end the film is wiped away from over the first sheet.
+            return stack![self.sheets(), canvas].into();
+        }
+        // No sheet frame while the film plays: only the film and a way out.
+        let skip = container(style::btn(
+            &self.c,
+            "Skip film",
+            style::Kind::Plain,
+            Some(Message::SkipFilm),
+        ))
+        .align_right(Length::Fill)
+        .align_bottom(Length::Fill)
+        .padding(Padding::from([18, 22]));
+        let paper = self.c.paper;
+        container(stack![canvas, skip])
+            .style(move |_| container::Style {
+                background: Some(paper.into()),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    /// The sheet behind, the rail and the current view in front.
+    fn sheets(&self) -> Element<'_, Message> {
         let block = sheets::block(self);
         let back = canvas(frame::Sheet { c: self.c, block })
             .width(Length::Fill)

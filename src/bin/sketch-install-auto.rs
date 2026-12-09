@@ -78,9 +78,10 @@ fn main() -> ExitCode {
     let Some(path) = args.get(1) else {
         return fail("usage: sketch-install-auto ANSWERS.json [LOG]");
     };
-    let log_path = args
-        .get(2)
-        .map_or_else(|| PathBuf::from("/tmp/sketch-installer/install.log"), PathBuf::from);
+    let log_path = args.get(2).map_or_else(
+        || PathBuf::from("/tmp/sketch-installer/install.log"),
+        PathBuf::from,
+    );
     let answers: Answers = match std::fs::read_to_string(path)
         .map_err(|e| e.to_string())
         .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))

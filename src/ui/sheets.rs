@@ -25,7 +25,7 @@ use sketch_installer::model::network::{
 use sketch_installer::model::operator::{KEYBOARDS, LOCALES, Root, ZONES};
 use sketch_installer::model::{Msg, Sheet, Tone};
 
-use super::film::{self, Content, Phase, Stage};
+use super::film::{self, Stage};
 use super::frame::{Block, RAIL};
 use super::style::{self, Colors, Kind};
 use super::{
@@ -57,12 +57,6 @@ pub fn block(app: &App) -> Block {
         notes: s(notes),
     };
     match &app.screen {
-        Screen::Film => film_block(film::phase(app.film_ms())),
-        Screen::Still(c) => match c {
-            Content::Fold => film_block(Phase::Prologue),
-            Content::Scene(i) => film_block(Phase::Scene(*i)),
-            Content::Finale { .. } => film_block(Phase::Finale),
-        },
         Screen::Recovery(_) => Block {
             title: "RECOVERY".into(),
             sheet: "—".into(),
@@ -143,48 +137,6 @@ pub fn block(app: &App) -> Block {
     }
 }
 
-fn film_block(p: Phase) -> Block {
-    let s = |v: [&str; 2]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    match p {
-        Phase::Prologue => Block {
-            title: "FOLD".into(),
-            sheet: "0 / 7".into(),
-            k1: "ERA".into(),
-            v1: "—".into(),
-            scale: "4 : 1".into(),
-            units: "UNITS: YEARS · mm · BIT".into(),
-            notes: s([
-                "A sheet of paper, folded into a plane.",
-                "It flies ahead through each era. Skip film or Esc goes straight to the installer.",
-            ]),
-        },
-        Phase::Scene(i) => {
-            let sc = film::scene(i);
-            Block {
-                title: sc.title.into(),
-                sheet: format!("{} / 7", i + 1),
-                k1: "ERA".into(),
-                v1: sc.era.into(),
-                scale: sc.scale.into(),
-                units: "UNITS: YEARS · mm · BIT".into(),
-                notes: s(sc.notes),
-            }
-        }
-        Phase::Finale | Phase::Done => Block {
-            title: "SKETCH LINUX".into(),
-            sheet: "—".into(),
-            k1: "ERA".into(),
-            v1: "NOW".into(),
-            scale: "1 : 1".into(),
-            units: "UNITS: YEARS · mm · BIT".into(),
-            notes: s([
-                "The next sheets set up this computer.",
-                "Nothing is written to a disk until the last sheet.",
-            ]),
-        },
-    }
-}
-
 /// The rail of tiles at the left. It measures its height and takes compact
 /// tiles when the full ones do not fit, so that it never needs a scrollbar.
 /// Only on a screen too short even for compact tiles does it scroll, with the
@@ -221,42 +173,25 @@ type RailTile = (&'static str, String, bool, bool, Option<Message>);
 
 fn rail_tiles(app: &App) -> Vec<RailTile> {
     let mut tiles: Vec<RailTile> = Vec::new();
-    match &app.screen {
-        Screen::Film | Screen::Still(_) => {
-            let current = match &app.screen {
-                Screen::Film => match film::phase(app.film_ms()) {
-                    Phase::Scene(i) => Some(i),
-                    _ => None,
-                },
-                Screen::Still(Content::Scene(i)) => Some(*i),
-                _ => None,
-            };
-            for (i, sc) in film::SCENES.iter().enumerate() {
-                tiles.push((sc.icon, sc.era.to_string(), current == Some(i), true, None));
-            }
-        }
-        _ => {
-            let current = match app.screen {
-                Screen::Sheet(s) => Some(s),
-                _ => None,
-            };
-            let installing = app.install.is_some();
-            for (i, s) in Sheet::ALL.iter().enumerate() {
-                let enabled = if installing {
-                    *s == Sheet::Install
-                } else {
-                    *s != Sheet::Install
-                };
-                let icon = ICONS.get(i).copied().unwrap_or("review");
-                tiles.push((
-                    icon,
-                    format!("S{}", i + 1),
-                    current == Some(*s),
-                    enabled,
-                    enabled.then_some(Message::Go(*s)),
-                ));
-            }
-        }
+    let current = match app.screen {
+        Screen::Sheet(s) => Some(s),
+        _ => None,
+    };
+    let installing = app.install.is_some();
+    for (i, s) in Sheet::ALL.iter().enumerate() {
+        let enabled = if installing {
+            *s == Sheet::Install
+        } else {
+            *s != Sheet::Install
+        };
+        let icon = ICONS.get(i).copied().unwrap_or("review");
+        tiles.push((
+            icon,
+            format!("S{}", i + 1),
+            current == Some(*s),
+            enabled,
+            enabled.then_some(Message::Go(*s)),
+        ));
     }
     tiles.push((
         "terminal",
@@ -314,8 +249,6 @@ pub fn power_menu(app: &App) -> El<'_> {
 
 pub fn main(app: &App) -> El<'_> {
     match &app.screen {
-        Screen::Film => film_view(app, film::film_frame(app.film_ms()), Some(app.film_ms())),
-        Screen::Still(c) => film_view(app, film::still(*c), None),
         Screen::Recovery(what) => recovery(app, what),
         Screen::Sheet(s) => match s {
             Sheet::Operator => operator(app),
@@ -506,96 +439,6 @@ fn error_box<'a>(
         col = col.push(Row::from_vec(buttons).spacing(10));
     }
     style::boxed(c, col, c.hi, 12)
-}
-
-// ---------------------------------------------------------------- film
-
-fn film_view(app: &App, frame: film::Frame, t: Option<f32>) -> El<'_> {
-    let c = &app.c;
-    let (title, sub) = match app.screen {
-        Screen::Still(Content::Fold) => (
-            "SKETCH".to_string(),
-            "Every machine starts as a drawing".to_string(),
-        ),
-        Screen::Still(Content::Scene(i)) => (
-            film::scene(i).title.to_string(),
-            film::scene(i).sub.to_string(),
-        ),
-        Screen::Still(Content::Finale { .. }) => {
-            ("SKETCH LINUX".into(), "Now draw your own machine".into())
-        }
-        _ => match film::phase(t.unwrap_or(0.0)) {
-            Phase::Prologue => ("SKETCH".into(), "Every machine starts as a drawing".into()),
-            Phase::Scene(i) => (
-                film::scene(i).title.to_string(),
-                film::scene(i).sub.to_string(),
-            ),
-            _ => ("SKETCH LINUX".into(), "Now draw your own machine".into()),
-        },
-    };
-    let ms = t.unwrap_or(match app.screen {
-        Screen::Still(Content::Scene(i)) => film::PROLOGUE + (i + 1) as f32 * film::SCENE,
-        Screen::Still(Content::Fold) => 0.0,
-        _ => film::TOTAL,
-    });
-    let secs = (ms / 1000.0) as u32;
-    let bar = row![
-        mono(format!("00:{secs:02}"), 12.0, c.ink2),
-        canvas_w(Track {
-            c: *c,
-            f: (ms / film::TOTAL).clamp(0.0, 1.0)
-        })
-        .width(Length::Fill)
-        .height(9),
-        style::btn(c, "Skip film", Kind::Plain, Some(Message::SkipFilm)),
-    ]
-    .spacing(14)
-    .align_y(Alignment::Center);
-    column![
-        style::header(c, &title, &sub),
-        canvas_w(Stage { frame, ink: c.pen })
-            .width(Length::Fill)
-            .height(Length::Fill),
-        bar,
-    ]
-    .spacing(10)
-    .into()
-}
-
-struct Track {
-    c: Colors,
-    f: f32,
-}
-
-impl canvas::Program<Message> for Track {
-    type State = ();
-    fn draw(
-        &self,
-        _: &(),
-        r: &Renderer,
-        _: &Theme,
-        b: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = pen::frame(r, b);
-        {
-            let mut p = Pen::new(
-                &mut frame,
-                self.c.pen,
-                Fit {
-                    scale: 1.0,
-                    origin: iced::Vector::ZERO,
-                },
-            );
-            p.line(0.0, 4.5, b.width, 4.5, self.c.ink2, 1.0);
-            for i in 0..7 {
-                let x = (film::PROLOGUE + i as f32 * film::SCENE) / film::TOTAL * b.width;
-                p.line(x, 0.0, x, 9.0, self.c.ink2, 1.0);
-            }
-            p.fill_rect(0.0, 2.0, b.width * self.f, 5.0, self.c.hi);
-        }
-        vec![frame.into_geometry()]
-    }
 }
 
 /// The dashed line above the actions.
