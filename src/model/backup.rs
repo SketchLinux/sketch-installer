@@ -117,6 +117,23 @@ impl Target {
         }
     }
 
+    /// The domains the sign-in may show pages from (a domain covers its
+    /// subdomains): the sign-in page of `web` and the pages it may pass
+    /// through, such as Microsoft's page for personal accounts.
+    pub fn web_domains(self) -> &'static [&'static str] {
+        match self {
+            Target::GoogleDrive => &["accounts.google.com", "accounts.youtube.com"],
+            Target::OneDrive => &[
+                "login.microsoftonline.com",
+                "login.microsoft.com",
+                "login.live.com",
+                "account.live.com",
+            ],
+            Target::Dropbox => &["www.dropbox.com"],
+            _ => &[],
+        }
+    }
+
     /// The rclone backend type and remote name.
     pub fn rclone(self) -> Option<(&'static str, &'static str)> {
         match self {

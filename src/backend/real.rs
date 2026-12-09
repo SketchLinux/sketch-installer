@@ -286,12 +286,18 @@ impl Backend for Real {
             cmd = if verb == "build" {
                 cmd.arg("--no-link").arg("--print-out-paths")
             } else {
+                // disko's tree holds functions, which have no JSON; the
+                // check of the plan reads only the device of each disk.
                 cmd.arg("--json")
+                    .arg("--apply")
+                    .arg("builtins.mapAttrs (_: d: { inherit (d) device; })")
             };
-            // Without proprietary drivers everything is on the stick.
-            if !model.nonfree {
-                cmd = cmd.arg("--offline");
-            }
+            // The stick carries the system for every kernel, but a machine
+            // still needs a few parts of its own (its initrd and kernel
+            // module set) whose build inputs are not on the stick. With a
+            // network nix downloads them; without one it gives up on the
+            // cache within seconds and builds from what the stick has.
+            cmd = cmd.arg("--option").arg("connect-timeout").arg("5");
             let out = self.run(&cmd.arg(attr(tail)), line)?;
             if !out.ok() {
                 return Err(Error::Command {
@@ -459,7 +465,6 @@ impl Real {
     }
 
     fn web_sign_in(&self, kind: &str, remote: &str, target: Target) -> Result<SignIn> {
-        let host = target.web().unwrap_or_default();
         let cmd = Cmd::new(
             Effect::Live,
             "rclone",
@@ -471,32 +476,94 @@ impl Real {
             .map_err(|e| spawn_error(&cmd, &e))?;
         let stderr = child.stderr.take();
         let stdout = child.stdout.take();
-        // rclone prints the local address to open on stderr, and the token on stdout.
-        let url = stderr.and_then(|s| {
-            BufReader::new(s)
-                .lines()
-                .map_while(std::result::Result::ok)
-                .find_map(|l| {
-                    l.split_whitespace()
+        // rclone prints the local address to open on stderr, and the token on
+        // stdout. Its stderr is read to the end, so that rclone never writes
+        // into a closed pipe (which would end it).
+        let (url_tx, url_rx) = mpsc::channel();
+        if let Some(s) = stderr {
+            thread::spawn(move || {
+                let mut url_tx = Some(url_tx);
+                for line in BufReader::new(s).lines().map_while(std::result::Result::ok) {
+                    if let Some(url) = line
+                        .split_whitespace()
                         .find(|w| w.starts_with("http://127.0.0.1:"))
-                        .map(str::to_string)
-                })
-        });
-        let Some(url) = url else {
+                        && let Some(tx) = url_tx.take()
+                    {
+                        let _ = tx.send(url.to_string());
+                    }
+                }
+            });
+        }
+        let Ok(url) = url_rx.recv_timeout(std::time::Duration::from_secs(30)) else {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(Error::Check("rclone did not offer a sign-in page.".into()));
         };
-        let browser = Cmd::new(
-            Effect::Live,
-            &self.signin_browser,
-            &["--allow", host, "--allow", "127.0.0.1", &url],
-        );
-        self.spawn(&browser)?;
-        let mut text = String::new();
-        if let Some(mut s) = stdout {
-            let _ = s.read_to_string(&mut text);
+        let mut args = vec!["--title".to_string(), target.name().to_string()];
+        for domain in target.web_domains() {
+            args.extend(["--allow".to_string(), (*domain).to_string()]);
         }
-        let _ = child.wait();
+        args.extend(["--allow".to_string(), "127.0.0.1".to_string(), url]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let browser_cmd = Cmd::new(Effect::Live, &self.signin_browser, &args);
+        let mut browser = match Command::new(&browser_cmd.program)
+            .args(&browser_cmd.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(spawn_error(&browser_cmd, &e));
+            }
+        };
+        // The token comes on rclone's stdout when it ends; read it aside.
+        let (tx, rx) = mpsc::channel();
+        if let Some(mut s) = stdout {
+            thread::spawn(move || {
+                let mut text = String::new();
+                let _ = s.read_to_string(&mut text);
+                let _ = tx.send(text);
+            });
+        }
+        // Whichever ends first ends the other: rclone with the answer closes
+        // the browser; the browser closed (Cancel) stops rclone.
+        let mut cancelled = false;
+        loop {
+            if child.try_wait().ok().flatten().is_some() {
+                let _ = browser.kill();
+                let _ = browser.wait();
+                break;
+            }
+            if let Ok(Some(status)) = browser.try_wait() {
+                // A browser that ended without the answer cancels at once;
+                // one that saw the answer gives rclone a moment to print the
+                // token.
+                let waits = if status.success() { 50 } else { 0 };
+                for _ in 0..waits {
+                    if child.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if child.try_wait().ok().flatten().is_none() {
+                    let _ = child.kill();
+                    cancelled = !status.success();
+                }
+                let _ = child.wait();
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let text = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_default();
+        if cancelled {
+            return Err(Error::Check("The sign-in was cancelled.".into()));
+        }
         let token = text
             .split("--->")
             .nth(1)

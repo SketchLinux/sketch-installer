@@ -28,7 +28,9 @@ use sketch_installer::model::{Msg, Sheet, Tone};
 use super::film::{self, Content, Phase, Stage};
 use super::frame::{Block, RAIL};
 use super::style::{self, Colors, Kind};
-use super::{App, Counter, FieldId, Loaded, Message, Screen, StepState, Test, icon_button, mono};
+use super::{
+    App, Counter, FieldId, Loaded, Message, Screen, StepState, Test, Tile, mono, tile_button,
+};
 
 type El<'a> = Element<'a, Message>;
 
@@ -106,7 +108,7 @@ pub fn block(app: &App) -> Block {
                 4,
                 "UNITS: % · GHz",
                 &[
-                    "The install itself needs no network; everything is on this stick.",
+                    "A network lets the install download the parts this stick lacks; without one it uses only the stick.",
                     "Choose no network to skip this sheet; connect later from the top bar.",
                 ],
             ),
@@ -183,9 +185,42 @@ fn film_block(p: Phase) -> Block {
     }
 }
 
+/// The rail of tiles at the left. It measures its height and takes compact
+/// tiles when the full ones do not fit, so that it never needs a scrollbar.
+/// Only on a screen too short even for compact tiles does it scroll, with the
+/// mouse wheel and without a visible bar.
 pub fn rail(app: &App) -> El<'_> {
-    let c = &app.c;
-    let mut col = Column::new().spacing(10).width(RAIL - 20.0);
+    iced::widget::responsive(move |size| {
+        let tiles = rail_tiles(app).len() as f32;
+        let fits = |tile: Tile, gap: f32| {
+            tiles * tile.height() + (tiles - 1.0).max(0.0) * gap <= size.height
+        };
+        let (tile, gap) = if fits(Tile::FULL, 10.0) {
+            (Tile::FULL, 10.0)
+        } else {
+            (Tile::COMPACT, 6.0)
+        };
+        let col = rail_column(app, tile, gap);
+        if fits(tile, gap) {
+            container(col).height(Length::Fill).into()
+        } else {
+            scrollable(col)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::hidden(),
+                ))
+                .height(Length::Fill)
+                .into()
+        }
+    })
+    .into()
+}
+
+/// One tile of the rail: icon, label, whether it is the current one, whether
+/// it can be pressed, and what pressing it does.
+type RailTile = (&'static str, String, bool, bool, Option<Message>);
+
+fn rail_tiles(app: &App) -> Vec<RailTile> {
+    let mut tiles: Vec<RailTile> = Vec::new();
     match &app.screen {
         Screen::Film | Screen::Still(_) => {
             let current = match &app.screen {
@@ -197,14 +232,7 @@ pub fn rail(app: &App) -> El<'_> {
                 _ => None,
             };
             for (i, sc) in film::SCENES.iter().enumerate() {
-                col = col.push(icon_button(
-                    c,
-                    sc.icon,
-                    sc.era,
-                    current == Some(i),
-                    true,
-                    None,
-                ));
+                tiles.push((sc.icon, sc.era.to_string(), current == Some(i), true, None));
             }
         }
         _ => {
@@ -220,10 +248,9 @@ pub fn rail(app: &App) -> El<'_> {
                     *s != Sheet::Install
                 };
                 let icon = ICONS.get(i).copied().unwrap_or("review");
-                col = col.push(icon_button(
-                    c,
+                tiles.push((
                     icon,
-                    &format!("S{}", i + 1),
+                    format!("S{}", i + 1),
                     current == Some(*s),
                     enabled,
                     enabled.then_some(Message::Go(*s)),
@@ -231,24 +258,36 @@ pub fn rail(app: &App) -> El<'_> {
             }
         }
     }
-    col = col.push(Space::new().height(Length::Fill));
-    col = col.push(icon_button(
-        c,
+    tiles.push((
         "terminal",
-        "TERM",
+        "TERM".to_string(),
         false,
         true,
         Some(Message::Terminal),
     ));
-    col = col.push(icon_button(
-        c,
+    tiles.push((
         "power",
-        "POWER",
+        "POWER".to_string(),
         app.power_menu,
         true,
         Some(Message::PowerMenu(!app.power_menu)),
     ));
-    scrollable(col).height(Length::Fill).into()
+    tiles
+}
+
+fn rail_column(app: &App, tile: Tile, gap: f32) -> Column<'_, Message> {
+    let c = &app.c;
+    let tiles = rail_tiles(app);
+    let last = tiles.len().saturating_sub(2);
+    let mut col = Column::new().spacing(gap).width(RAIL - 20.0);
+    for (i, (icon, label, on, enabled, msg)) in tiles.into_iter().enumerate() {
+        // TERM and POWER sit at the bottom.
+        if i == last {
+            col = col.push(Space::new().height(Length::Fill));
+        }
+        col = col.push(tile_button(c, tile, icon, &label, on, enabled, msg));
+    }
+    col
 }
 
 pub fn power_menu(app: &App) -> El<'_> {
@@ -327,8 +366,9 @@ pub fn blocker(app: &App, s: Sheet) -> Option<String> {
 
 // ---------------------------------------------------------------- pieces
 
-fn split<'a>(form: impl Into<El<'a>>, aside: impl Into<El<'a>>) -> El<'a> {
-    scrollable(
+fn split<'a>(c: &Colors, form: impl Into<El<'a>>, aside: impl Into<El<'a>>) -> El<'a> {
+    style::scroll(
+        c,
         row![
             container(form.into()).width(Length::FillPortion(105)),
             container(aside.into()).width(Length::FillPortion(95)),
@@ -883,7 +923,7 @@ fn operator(app: &App) -> El<'_> {
         app,
         "OPERATOR",
         "Who uses this machine · the first account is its administrator",
-        split(form, aside),
+        split(c, form, aside),
         acts,
     )
 }
@@ -1181,7 +1221,7 @@ fn disks(app: &App) -> El<'_> {
         app,
         "DISKS",
         "Where Sketch goes · choose the disks and how they work together · the whole pool is encrypted",
-        split(form, aside),
+        split(c, form, aside),
         acts,
     )
 }
@@ -1575,7 +1615,7 @@ fn kernel_sheet(app: &App) -> El<'_> {
     } else {
         "Read from this machine · only kernels its CPU can run are offered"
     };
-    sheet_view(app, "KERNEL", sub, split(form, aside), acts)
+    sheet_view(app, "KERNEL", sub, split(c, form, aside), acts)
 }
 
 /// Graphics and accelerators: the GPUs and NPUs of the hardware report with
@@ -2017,7 +2057,7 @@ fn network(app: &App) -> El<'_> {
             return sheet_view(
                 app,
                 "NETWORK",
-                "Optional · the install needs no network",
+                "Optional · recommended: the install downloads what the stick lacks",
                 loading(app, "the network devices"),
                 Space::new().into(),
             );
@@ -2044,7 +2084,7 @@ fn network(app: &App) -> El<'_> {
             return sheet_view(
                 app,
                 "NETWORK",
-                "Optional · the install needs no network",
+                "Optional · recommended: the install downloads what the stick lacks",
                 failed(app, e),
                 acts,
             );
@@ -2208,8 +2248,8 @@ fn network(app: &App) -> El<'_> {
     sheet_view(
         app,
         "NETWORK",
-        "Optional · the install needs no network · connections saved here are used by the installed system",
-        split(form, aside),
+        "Optional · recommended for the install · connections saved here are used by the installed system",
+        split(c, form, aside),
         acts,
     )
 }
@@ -3152,7 +3192,7 @@ fn backup_sheet(app: &App) -> El<'_> {
         app,
         "BACKUP",
         "Local copies protect against mistakes · a remote backup protects against losing the machine",
-        split(form, aside),
+        split(c, form, aside),
         acts,
     )
 }
@@ -3561,8 +3601,8 @@ fn review(app: &App) -> El<'_> {
                         d.dev,
                         match chosen.len() {
                             1 => String::new(),
-                            2 => ", 1 copy".into(),
-                            n => format!(", {} copies", n - 1),
+                            2 => " · copied to the other disk".into(),
+                            n => format!(" · copied to the other {} disks", n - 1),
                         }
                     )
                 })
@@ -3854,10 +3894,10 @@ fn review(app: &App) -> El<'_> {
                 ch.operator.host_name
             )
         ),
-        container(scrollable(style::code(c, &host_lines, 11.5))).max_height(300),
+        container(style::scroll(c, style::code(c, &host_lines, 11.5))).max_height(300),
         style::caption(c, "Also written · not in Nix"),
         style::code(c, &files, 11.5),
-        style::caption(c, "What sheet 7 does, offline"),
+        style::caption(c, "What sheet 7 does"),
         style::boxed(c, steps, c.ink, 0),
     ]
     .spacing(10);
@@ -3893,7 +3933,7 @@ fn review(app: &App) -> El<'_> {
         app,
         "REVIEW",
         "Check every choice · nothing has been written yet · Install starts on the next sheet",
-        split(form, aside),
+        split(c, form, aside),
         acts,
     )
 }
@@ -4140,7 +4180,7 @@ fn install(app: &App) -> El<'_> {
         }
         right = right.push(style::boxed(
             c,
-            scrollable(log)
+            style::scroll(c, log)
                 .anchor_bottom()
                 .height(Length::Fill)
                 .width(Length::Fill),
@@ -4211,7 +4251,7 @@ fn install(app: &App) -> El<'_> {
     } else {
         (
             "INSTALL".to_string(),
-            "Writing Sketch to your disks · keep the machine on · it needs no network".to_string(),
+            "Writing Sketch to your disks · keep the machine on".to_string(),
         )
     };
     let body = row![

@@ -1217,9 +1217,44 @@ fn example(c: &mut Choices) {
     c.network.psk = Secret::new("atelier-wifi-2026");
 }
 
-/// A small button with an icon, for the rail and the ways out.
-pub fn icon_button<'a>(
+/// The measures of an icon button. The rail uses the compact one when the
+/// screen is too short for a column of full tiles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tile {
+    icon: f32,
+    label: f32,
+    gap: f32,
+    top: f32,
+    bottom: f32,
+}
+
+impl Tile {
+    pub const FULL: Tile = Tile {
+        icon: 30.0,
+        label: 13.0,
+        gap: 4.0,
+        top: 10.0,
+        bottom: 7.0,
+    };
+    pub const COMPACT: Tile = Tile {
+        icon: 22.0,
+        label: 11.0,
+        gap: 2.0,
+        top: 6.0,
+        bottom: 4.0,
+    };
+
+    /// The height of the tile: the label's line is 1.3 times its size,
+    /// rounded up so that the sum never comes out short.
+    pub fn height(&self) -> f32 {
+        (self.top + self.icon + self.gap + self.label * 1.3 + self.bottom).ceil() + 1.0
+    }
+}
+
+/// A tile of the rail: an icon over a label, with the measures of `tile`.
+pub fn tile_button<'a>(
     c: &Colors,
+    tile: Tile,
     icon: &'static str,
     label: &str,
     on: bool,
@@ -1240,17 +1275,20 @@ pub fn icon_button<'a>(
             color,
             c: col
         })
-        .width(30)
-        .height(30),
-        text(label.to_string()).size(13).font(LETTER).color(color),
+        .width(tile.icon)
+        .height(tile.icon),
+        text(label.to_string())
+            .size(tile.label)
+            .font(LETTER)
+            .color(color),
     ]
-    .spacing(4)
+    .spacing(tile.gap)
     .align_x(iced::Alignment::Center);
     button(container(body).center_x(Length::Fill))
         .width(Length::Fill)
         .padding(Padding {
-            top: 10.0,
-            bottom: 7.0,
+            top: tile.top,
+            bottom: tile.bottom,
             left: 4.0,
             right: 4.0,
         })
