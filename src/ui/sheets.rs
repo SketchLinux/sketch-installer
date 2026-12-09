@@ -3360,6 +3360,9 @@ fn review(app: &App) -> El<'_> {
     let ch = &app.choices;
     let op = ch.operator.check();
     let st = ch.storage.check(&disks, &app.tpm);
+    let passphrase_ok = st.passphrase2.tone == Tone::Good
+        && ch.storage.passphrase.chars() >= 8
+        && ch.storage.passphrase.expose().len() <= 512;
     let net = ch.network.check(&found);
     let bk = ch.backup.check(ch.network.online(&found));
     let chosen = ch.storage.chosen(&disks);
@@ -3454,11 +3457,15 @@ fn review(app: &App) -> El<'_> {
         (
             "Encryption",
             Some(Sheet::Disks),
-            !st.passphrase.is_bad() && st.passphrase2.tone == Tone::Good,
-            if st.passphrase2.tone == Tone::Good {
-                "aes-256-gcm · passphrase set".into()
+            // Only what stops ZFS blocks the install (too short, too long,
+            // the two differ); a weak passphrase is a warning, as on sheet 2.
+            passphrase_ok,
+            if !passphrase_ok {
+                "passphrase missing or not accepted".into()
+            } else if st.bits < 60 {
+                "aes-256-gcm · passphrase set (weak: a longer one is safer)".into()
             } else {
-                "passphrase missing".into()
+                "aes-256-gcm · passphrase set".into()
             },
             if app.tpm.found.is_some() {
                 format!(
