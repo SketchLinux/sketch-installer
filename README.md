@@ -56,9 +56,12 @@ Nothing is written to any disk.
   separate program, `sketch-installer-helper`, as one typed operation at a
   time. The helper knows a fixed list of operations, runs no shell, accepts
   no path outside `/mnt` and the passphrase file, and checks every argument
-  again itself. It never runs a program or a system its caller names: it
-  writes the host's files into a flake of its own under a root-only
-  directory, builds the system and the disk scripts itself (offline, with
+  again itself. It never runs a program, a system or Nix text its caller
+  gives: it takes the host as a typed model (every field checked by type,
+  list and character set), renders the host file itself, describes the
+  hardware with its own `nixos-facter` run (or a generic `hardware.nix`),
+  writes them into a flake of its own under a root-only directory, builds
+  the system and the disk scripts itself (offline, with
   the distribution flake fixed when the helper is built), and later runs
   exactly what it built. Its other programs have fixed names, found in a PATH
   fixed when it is built; it clears the caller's environment, and refuses

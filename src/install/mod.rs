@@ -12,9 +12,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::backend::{Backend, BuildInput, Cmd, Effect, Exec};
+use crate::backend::{Backend, Built, Cmd, Effect, Exec};
 use crate::error::{Error, Result};
 use crate::hostgen::{self, Data};
+use crate::hostnix::HostModel;
 use crate::log::Logger;
 use crate::model::disks::{Disk, size_text};
 use crate::probe::System;
@@ -63,12 +64,8 @@ pub struct Job {
     pub passphrase2: Secret,
     pub usb_unlock: bool,
     pub kernel: String,
-    /// The host file with facter.json, and with a generic hardware.nix for
-    /// when nixos-facter fails at install time.
-    pub host_nix: String,
-    pub host_nix_generic: String,
-    /// Proprietary drivers are on; they are downloaded, so the build needs a network.
-    pub nonfree: bool,
+    /// The host as data; the root helper renders the host file from it.
+    pub model: HostModel,
     pub secret_files: Vec<hostgen::File>,
 }
 
@@ -113,9 +110,11 @@ impl Job {
             passphrase2: c.storage.passphrase2.clone(),
             usb_unlock: c.storage.usb_unlock,
             kernel: input.kernel().nix().to_string(),
-            host_nix: input.host_nix_with(true),
-            host_nix_generic: input.host_nix_with(false),
-            nonfree: input.nonfree,
+            model: {
+                let m = input.host_model();
+                m.validate()?;
+                m
+            },
             secret_files: input.secret_files(),
         })
     }
@@ -181,7 +180,7 @@ impl Step {
     pub fn title(self) -> &'static str {
         match self {
             Step::ReadDisks => "Reading the disks again",
-            Step::WriteHostFiles => "Describing the hardware",
+            Step::WriteHostFiles => "Checking the host description",
             Step::HashPasswords => "Hashing the passwords",
             Step::BuildSystem => "Building the system",
             Step::CheckPlan => "Checking the disk plan",
@@ -200,7 +199,7 @@ impl Step {
     pub fn tool(self) -> &'static str {
         match self {
             Step::ReadDisks | Step::RereadDisks => "lsblk",
-            Step::WriteHostFiles => "nixos-facter",
+            Step::WriteHostFiles => "host model",
             Step::HashPasswords => "mkpasswd",
             Step::BuildSystem => "nix build",
             Step::CheckPlan => "disko",
@@ -221,13 +220,13 @@ impl Step {
             Step::ReadDisks => format!("{n} disk{s} · by-id path, size, in use"),
             Step::WriteHostFiles => {
                 format!(
-                    "hosts/{} · facter.json, or a generic hardware.nix",
+                    "hosts/{} · every field checked before the build",
                     job.host
                 )
             }
             Step::HashPasswords => "yescrypt · the passwords never reach a file".into(),
             Step::BuildSystem => {
-                "as root, offline, from this stick · the system and the disk scripts".into()
+                "as root, offline, from this stick · the hardware report, the system and the disk scripts".into()
             }
             Step::CheckPlan => format!("disko dry run · only the {n} chosen disk{s}"),
             Step::CheckKey => {
@@ -298,8 +297,8 @@ impl Step {
 /// What the proofs found, for the steps after them.
 #[derive(Debug, Default)]
 struct Found {
-    /// How the hardware is described: (file name, contents, host file).
-    hardware: Option<(String, String, String)>,
+    /// What the build gave.
+    built: Option<Built>,
     hashes: BTreeMap<String, String>,
     toplevel: Option<String>,
     format_script: Option<String>,
@@ -383,7 +382,7 @@ impl<'a> Installer<'a> {
     fn step(&mut self, step: Step, progress: &mut dyn FnMut(f32)) -> Result<()> {
         match step {
             Step::ReadDisks | Step::RereadDisks => self.check_disks(),
-            Step::WriteHostFiles => self.write_host_files(),
+            Step::WriteHostFiles => self.check_host(),
             Step::HashPasswords => self.hash_passwords(),
             Step::BuildSystem => self.build(progress),
             Step::CheckPlan => self.check_plan(),
@@ -449,49 +448,26 @@ impl<'a> Installer<'a> {
         Ok(())
     }
 
-    /// The hardware report of nixos-facter; when it fails, a generic
-    /// hardware.nix from nixos-generate-config, with the reason in the log.
-    fn describe_hardware(&self) -> Result<(String, String, String)> {
-        let facter = self
-            .exec
-            .try_run(&Cmd::new(Effect::Read, "nixos-facter", &[]))?;
-        let report = if facter.ok() {
-            crate::model::hardware::parse_facter(&facter.stdout).map(|_| facter.stdout.clone())
-        } else {
-            Err(Error::Check(format!(
-                "nixos-facter stopped with exit code {}",
-                facter.code
-            )))
-        };
-        match report {
-            Ok(json) => Ok(("facter.json".into(), json, self.job.host_nix.clone())),
-            Err(e) => {
-                self.log().fail(format!(
-                    "no hardware report ({e}); the system is described by a generic hardware.nix instead"
-                ));
-                let hw = self
-                    .exec
-                    .run(&Cmd::new(
-                        Effect::Read,
-                        "nixos-generate-config",
-                        &["--no-filesystems", "--show-hardware-config"],
-                    ))?
-                    .stdout;
-                if !hw.contains('{') {
-                    return Err(Error::Check(
-                        "nixos-generate-config printed no hardware configuration.".into(),
-                    ));
-                }
-                Ok(("hardware.nix".into(), hw, self.job.host_nix_generic.clone()))
+    /// The host description, checked again by type and character set before
+    /// the root helper builds from it.
+    fn check_host(&mut self) -> Result<()> {
+        self.job.model.validate()?;
+        self.log().text(format!(
+            "hosts/{}: {} disk{}, kernel {}{}",
+            self.job.model.host,
+            self.job.model.storage.disks.len(),
+            if self.job.model.storage.disks.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
+            self.job.model.kernel,
+            if self.job.model.nonfree {
+                ", proprietary drivers"
+            } else {
+                ""
             }
-        }
-    }
-
-    fn write_host_files(&mut self) -> Result<()> {
-        let (name, body, host_nix) = self.describe_hardware()?;
-        self.log()
-            .text(format!("hosts/{}: default.nix and {name}", self.job.host));
-        self.found.hardware = Some((name, body, host_nix));
+        ));
         Ok(())
     }
 
@@ -527,21 +503,7 @@ impl<'a> Installer<'a> {
     }
 
     fn build(&mut self, progress: &mut dyn FnMut(f32)) -> Result<()> {
-        let (hardware_name, hardware, host_nix) = self
-            .found
-            .hardware
-            .clone()
-            .ok_or_else(|| missing("the hardware description"))?;
-        let input = BuildInput {
-            host: self.job.host.clone(),
-            host_nix,
-            hardware_name,
-            hardware,
-            // Without proprietary drivers everything is on the stick; with
-            // them, the drivers are downloaded.
-            download: self.job.nonfree,
-        };
-        let built = self.exec.build(&input)?;
+        let built = self.exec.build(&self.job.model)?;
         for p in [&built.toplevel, &built.format, &built.mount] {
             if !p.starts_with("/nix/store/") {
                 return Err(Error::Check("The build gave no store path.".into()));
@@ -568,10 +530,11 @@ impl<'a> Installer<'a> {
             "system {}: {paths} store paths, all on this stick",
             built.toplevel
         ));
-        self.found.toplevel = Some(built.toplevel);
-        self.found.format_script = Some(built.format);
-        self.found.mount_script = Some(built.mount);
-        self.found.plan = Some(built.plan);
+        self.found.toplevel = Some(built.toplevel.clone());
+        self.found.format_script = Some(built.format.clone());
+        self.found.mount_script = Some(built.mount.clone());
+        self.found.plan = Some(built.plan.clone());
+        self.found.built = Some(built);
         self.found.paths = paths;
         Ok(())
     }
@@ -915,40 +878,29 @@ impl<'a> Installer<'a> {
 
     fn write_settings(&mut self) -> Result<()> {
         self.ensure_mounted()?;
-        let (hw_name, hw, host_nix) = self
+        let built = self
             .found
-            .hardware
+            .built
             .clone()
-            .ok_or_else(|| missing("the hardware description"))?;
-        let host_dir = self.root(&format!("{}/hosts/{}", hostgen::CONFIG_DIR, self.job.host));
-        self.exec.mkdir(&host_dir, 0o755, Effect::Target)?;
+            .ok_or_else(|| missing("the built system"))?;
+        // The host files are written by the builder, from its own build.
+        self.exec.write_config(&built)?;
+        let host_dir = format!("{}/hosts/{}", hostgen::CONFIG_DIR, built.host);
+        self.verify_file(
+            &self.root(&format!("{host_dir}/default.nix")),
+            built.host_nix.as_bytes(),
+        )?;
+        self.verify_file(
+            &self.root(&format!("{host_dir}/{}", built.hardware_name)),
+            built.hardware.as_bytes(),
+        )?;
         self.exec
             .mkdir(&self.root(hostgen::SECRETS), 0o700, Effect::Target)?;
         self.exec
             .mkdir(&self.root(hostgen::NM_DIR), 0o700, Effect::Target)?;
         self.exec
             .mkdir(&self.root("/persist/var/log"), 0o755, Effect::Target)?;
-        let mut files: Vec<(String, Vec<u8>, u32)> = vec![
-            (
-                format!("{}/flake.nix", hostgen::CONFIG_DIR),
-                hostgen::flake_nix().into_bytes(),
-                0o644,
-            ),
-            (
-                format!(
-                    "{}/hosts/{}/default.nix",
-                    hostgen::CONFIG_DIR,
-                    self.job.host
-                ),
-                host_nix.into_bytes(),
-                0o644,
-            ),
-            (
-                format!("{}/hosts/{}/{hw_name}", hostgen::CONFIG_DIR, self.job.host),
-                hw.into_bytes(),
-                0o644,
-            ),
-        ];
+        let mut files: Vec<(String, Vec<u8>, u32)> = Vec::new();
         for f in &self.job.secret_files {
             let bytes = match &f.data {
                 Data::Text(t) => t.clone().into_bytes(),

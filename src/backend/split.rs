@@ -8,9 +8,10 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use super::real::Real;
-use super::{Backend, BuildInput, Built, Cmd, Effect, Mode, Output, WifiTest};
+use super::{Backend, Built, Cmd, Effect, Mode, Output, WifiTest};
 use crate::error::{Error, Result};
 use crate::helper::{self, ArmDisk, KEY_FILE, Op, ROOT, Request, Response, USER_PROGRAMS};
+use crate::hostnix::HostModel;
 use crate::model::backup::{SignIn, Target};
 use crate::model::network::WgConfig;
 use crate::secret::Secret;
@@ -175,10 +176,10 @@ impl Backend for Split {
         self.local.sign_in(target, proton)
     }
 
-    fn build(&self, input: &BuildInput, line: &mut dyn FnMut(&str)) -> Result<Built> {
+    fn build(&self, model: &HostModel, line: &mut dyn FnMut(&str)) -> Result<Built> {
         match self.send(
             Op::Build {
-                input: input.clone(),
+                model: Box::new(model.clone()),
             },
             None,
             line,
@@ -189,6 +190,11 @@ impl Backend for Split {
             }
             other => Err(helper::unexpected(other)),
         }
+    }
+
+    fn write_config(&self, _built: &Built) -> Result<()> {
+        // The helper writes the files of its own build, not ours.
+        self.done(Op::WriteConfig {})
     }
 
     fn arm(&self, disks: &[(String, u64)]) -> Result<()> {

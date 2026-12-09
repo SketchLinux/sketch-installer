@@ -10,9 +10,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
-use super::{Backend, BuildInput, Built, Cmd, Effect, Mode, Output, WifiTest};
+use super::{Backend, Built, Cmd, Effect, Mode, Output, WifiTest};
 use crate::error::{Error, Result};
 use crate::hostgen;
+use crate::hostnix::{self, HostModel};
 use crate::model::backup::{SignIn, Target};
 use crate::model::network::WgConfig;
 use crate::nm;
@@ -217,12 +218,37 @@ impl Backend for Real {
         }
     }
 
-    fn build(&self, input: &BuildInput, line: &mut dyn FnMut(&str)) -> Result<Built> {
+    fn build(&self, model: &HostModel, line: &mut dyn FnMut(&str)) -> Result<Built> {
+        model.validate()?;
+        // The hardware: this builder's own report, or a generic hardware.nix.
+        let facter = self.run(&Cmd::new(Effect::Read, "nixos-facter", &[]), &mut |_| {})?;
+        let report = facter.ok() && crate::model::hardware::parse_facter(&facter.stdout).is_ok();
+        let (hardware_name, hardware) = if report {
+            ("facter.json".to_string(), facter.stdout)
+        } else {
+            line(&format!(
+                "nixos-facter gave no report (exit {}); using a generic hardware.nix",
+                facter.code
+            ));
+            let cmd = Cmd::new(
+                Effect::Read,
+                "nixos-generate-config",
+                &["--no-filesystems", "--show-hardware-config"],
+            );
+            let out = self.run(&cmd, line)?;
+            if !out.ok() || !out.stdout.contains('{') {
+                return Err(Error::Check(
+                    "nixos-generate-config printed no hardware configuration.".into(),
+                ));
+            }
+            ("hardware.nix".to_string(), out.stdout)
+        };
+        let host_nix = hostnix::render(model, report);
         let dir = Path::new(crate::helper::FLAKE_DIR);
         if dir.exists() {
             fs::remove_dir_all(dir).map_err(|e| Error::io(dir, &e))?;
         }
-        let host_dir = dir.join("hosts").join(&input.host);
+        let host_dir = dir.join("hosts").join(&model.host);
         self.create_dir_all(&host_dir, 0o700, Effect::Live)?;
         self.create_dir_all(dir, 0o700, Effect::Live)?;
         self.write_file(
@@ -233,13 +259,13 @@ impl Backend for Real {
         )?;
         self.write_file(
             &host_dir.join("default.nix"),
-            input.host_nix.as_bytes(),
+            host_nix.as_bytes(),
             0o600,
             Effect::Live,
         )?;
         self.write_file(
-            &host_dir.join(&input.hardware_name),
-            input.hardware.as_bytes(),
+            &host_dir.join(&hardware_name),
+            hardware.as_bytes(),
             0o600,
             Effect::Live,
         )?;
@@ -247,7 +273,7 @@ impl Backend for Real {
             format!(
                 "path:{}#nixosConfigurations.{}.config.{tail}",
                 dir.display(),
-                hostgen::nix_str(&input.host)
+                hostnix::nix_str(&model.host)
             )
         };
         let nix = |verb: &str, tail: &str, line: &mut dyn FnMut(&str)| -> Result<String> {
@@ -262,7 +288,8 @@ impl Backend for Real {
             } else {
                 cmd.arg("--json")
             };
-            if !input.download {
+            // Without proprietary drivers everything is on the stick.
+            if !model.nonfree {
                 cmd = cmd.arg("--offline");
             }
             let out = self.run(&cmd.arg(attr(tail)), line)?;
@@ -301,7 +328,36 @@ impl Backend for Real {
             format,
             mount,
             plan,
+            host: model.host.clone(),
+            host_nix,
+            hardware_name,
+            hardware,
         })
+    }
+
+    fn write_config(&self, built: &Built) -> Result<()> {
+        let root = Path::new(crate::helper::ROOT);
+        let config = root.join(hostgen::CONFIG_DIR.trim_start_matches('/'));
+        let host_dir = config.join("hosts").join(&built.host);
+        crate::helper::contained(root, &host_dir)?;
+        self.create_dir_all(&host_dir, 0o755, Effect::Target)?;
+        crate::helper::contained(root, &host_dir)?;
+        let files = [
+            (config.join("flake.nix"), hostgen::flake_nix()),
+            (host_dir.join("default.nix"), built.host_nix.clone()),
+            (host_dir.join(&built.hardware_name), built.hardware.clone()),
+        ];
+        for (p, body) in &files {
+            crate::helper::contained(root, p)?;
+            self.write_file(p, body.as_bytes(), 0o644, Effect::Target)?;
+        }
+        // A file of an earlier attempt must not shadow the hardware description.
+        let other = if built.hardware_name == "facter.json" {
+            "hardware.nix"
+        } else {
+            "facter.json"
+        };
+        self.remove_file(&host_dir.join(other), Effect::Target)
     }
 
     fn spawn(&self, cmd: &Cmd) -> Result<()> {

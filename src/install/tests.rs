@@ -350,6 +350,10 @@ fn every_privileged_command_is_an_operation_of_the_helper() {
         format: "/nix/store/1h3kd9wq8vz7y5m2-disko-format".into(),
         mount: "/nix/store/2k4ld8xp7qz6n3c1-disko-mount".into(),
         plan: String::new(),
+        host: "analytical".into(),
+        host_nix: String::new(),
+        hardware_name: String::new(),
+        hardware: String::new(),
     };
     for cmd in sim.cmds() {
         let op = crate::helper::Op::from_cmd(&cmd, Some(&built));

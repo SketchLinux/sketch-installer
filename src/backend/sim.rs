@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use super::{Backend, BuildInput, Built, Cmd, Effect, Mode, Output, WifiTest};
+use super::{Backend, Built, Cmd, Effect, Mode, Output, WifiTest};
 use crate::error::{Error, Result};
+use crate::hostnix::HostModel;
 use crate::model::backup::{SignIn, Target};
 use crate::model::network::WgConfig;
 use crate::secret::Secret;
@@ -529,8 +530,18 @@ impl Backend for Sim {
         }
     }
 
-    fn build(&self, input: &BuildInput, line: &mut dyn FnMut(&str)) -> Result<Built> {
-        match self.record(format!("build {}", input.host), Effect::Live) {
+    fn build(&self, model: &HostModel, line: &mut dyn FnMut(&str)) -> Result<Built> {
+        let empty = || Built {
+            toplevel: String::new(),
+            format: String::new(),
+            mount: String::new(),
+            plan: String::new(),
+            host: model.host.clone(),
+            host_nix: String::new(),
+            hardware_name: String::new(),
+            hardware: String::new(),
+        };
+        match self.record(format!("build {}", model.host), Effect::Live) {
             Some(Fault::Fail | Fault::Missing) => {
                 return Err(Error::Command {
                     program: "nix".into(),
@@ -538,26 +549,26 @@ impl Backend for Sim {
                     output: "injected failure".into(),
                 });
             }
-            Some(Fault::Garbage) => {
-                return Ok(Built {
-                    toplevel: String::new(),
-                    format: String::new(),
-                    mount: String::new(),
-                    plan: String::new(),
-                });
-            }
+            Some(Fault::Garbage) => return Ok(empty()),
             None => {}
         }
+        model.validate()?;
+        // The builder's own hardware report, or a generic hardware.nix.
+        let facter = self.record("nixos-facter".into(), Effect::Read).is_none();
+        let (hardware_name, hardware) = if facter {
+            ("facter.json".to_string(), SAMPLE_REPORT.to_string())
+        } else {
+            line("nixos-facter gave no report; using a generic hardware.nix");
+            (
+                "hardware.nix".to_string(),
+                "{ ... }: { boot.initrd.availableKernelModules = [ \"nvme\" ]; }\n".to_string(),
+            )
+        };
         self.sleep(4500);
-        let disks: Vec<String> = input
-            .host_nix
-            .split('"')
-            .filter(|t| t.starts_with("/dev/disk/by-id/"))
-            .map(str::to_string)
-            .collect();
+        let disks = &model.storage.disks;
         let toplevel = format!(
             "/nix/store/0v6sj9cp2wkb4x1q-nixos-system-{}-26.11",
-            input.host
+            model.host
         );
         let format = "/nix/store/1h3kd9wq8vz7y5m2-disko-format".to_string();
         let mount = "/nix/store/2k4ld8xp7qz6n3c1-disko-mount".to_string();
@@ -584,7 +595,53 @@ impl Backend for Sim {
             format,
             mount,
             plan: format!("{{{}}}", plan.join(",")),
+            host: model.host.clone(),
+            host_nix: crate::hostnix::render(model, facter),
+            hardware_name,
+            hardware,
         })
+    }
+
+    fn write_config(&self, built: &Built) -> Result<()> {
+        match self.record(
+            format!("write the config of {}", built.host),
+            Effect::Target,
+        ) {
+            Some(Fault::Fail | Fault::Missing) => {
+                Err(Self::io_fault(Path::new("/mnt/persist/etc/nixos")))
+            }
+            fault => {
+                let dir = format!("/mnt{}/hosts/{}", crate::hostgen::CONFIG_DIR, built.host);
+                let mut s = self.lock();
+                let garbage = fault == Some(Fault::Garbage);
+                let body = |t: &str| {
+                    if garbage {
+                        Vec::new()
+                    } else {
+                        t.as_bytes().to_vec()
+                    }
+                };
+                s.files.insert(
+                    PathBuf::from(format!("/mnt{}/flake.nix", crate::hostgen::CONFIG_DIR)),
+                    body(&crate::hostgen::flake_nix()),
+                );
+                s.files.insert(
+                    PathBuf::from(format!("{dir}/default.nix")),
+                    body(&built.host_nix),
+                );
+                s.files.insert(
+                    PathBuf::from(format!("{dir}/{}", built.hardware_name)),
+                    body(&built.hardware),
+                );
+                let other = if built.hardware_name == "facter.json" {
+                    "hardware.nix"
+                } else {
+                    "facter.json"
+                };
+                s.files.remove(Path::new(&format!("{dir}/{other}")));
+                Ok(())
+            }
+        }
     }
 
     fn arm(&self, disks: &[(String, u64)]) -> Result<()> {

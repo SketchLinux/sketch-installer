@@ -28,7 +28,8 @@ pub struct Device {
     pub pci: Option<(u64, u64)>,
     /// Devicetree compatible strings.
     pub compatible: Vec<String>,
-    /// PCI class and subclass as four hex digits ("0300"), or "".
+    /// PCI class, subclass and programming interface as hex digits
+    /// ("030000"), or fewer when the report has fewer, or "".
     pub class: String,
     pub slot: String,
     /// The kernel driver bound now, or "none".
@@ -154,9 +155,15 @@ pub fn parse_facter(json: &str) -> Result<Report> {
             let Some(index) = d.get("index").and_then(Value::as_u64) else {
                 continue;
             };
-            let class = match (id_value(d.get("base_class")), id_value(d.get("sub_class"))) {
-                (Some(b), Some(s)) => format!("{b:02x}{s:02x}"),
-                (Some(b), None) => format!("{b:02x}"),
+            // Class, subclass and programming interface, as the distribution reads them.
+            let class = match (
+                id_value(d.get("base_class")),
+                id_value(d.get("sub_class")),
+                id_value(d.get("pci_interface")),
+            ) {
+                (Some(b), Some(s), Some(i)) => format!("{b:02x}{s:02x}{i:02x}"),
+                (Some(b), Some(s), None) => format!("{b:02x}{s:02x}"),
+                (Some(b), None, _) => format!("{b:02x}"),
                 _ => String::new(),
             };
             let compatible = match d.get("compatible") {
@@ -357,6 +364,9 @@ pub struct PlatformMatch {
     pub chassis: Option<Vec<String>>,
     /// PCI ids `vendor:device`, hex; any of them present.
     pub pci: Option<Vec<String>>,
+    /// Prefixes of the six-digit hex class, subclass and programming
+    /// interface; a device of one of them present.
+    pub pci_class: Option<Vec<String>>,
 }
 
 /// A rule of `platforms.toml`: free; every matching rule applies.
@@ -401,6 +411,12 @@ impl PlatformRule {
             && m.pci
                 .as_ref()
                 .is_none_or(|l| l.iter().any(|x| pci.contains(&x.to_lowercase())))
+            && m.pci_class.as_ref().is_none_or(|l| {
+                r.devices.iter().any(|d| {
+                    l.iter()
+                        .any(|p| !d.class.is_empty() && d.class.starts_with(&p.to_lowercase()))
+                })
+            })
     }
 }
 
@@ -785,6 +801,29 @@ mod tests {
             "a non-free rule needs a package"
         );
         assert!(t(format!("{base}{base}")).is_err(), "ids are unique");
+    }
+
+    #[test]
+    fn platform_rules_match_a_pci_class_with_its_interface() {
+        let json = r#"{"hardware":{"usb_controller":[{"index":7,"base_class":{"value":12},"sub_class":{"value":3},
+            "pci_interface":{"value":64},"vendor":{"value":32902},"device":{"value":41477}}]},"smbios":{}}"#;
+        let r = parse_facter(json).unwrap();
+        assert_eq!(r.devices[0].class, "0c0340");
+        let rule = |class: &str| PlatformRule {
+            id: "usb4".into(),
+            sets: "bolt".into(),
+            reason: None,
+            nixos_hardware: None,
+            matches: PlatformMatch {
+                pci_class: Some(vec![class.into()]),
+                ..Default::default()
+            },
+            settings: None,
+            packages: None,
+        };
+        assert!(rule("0c0340").matches(&r));
+        assert!(rule("0C03").matches(&r));
+        assert!(!rule("0c0330").matches(&r));
     }
 
     #[test]

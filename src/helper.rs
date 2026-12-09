@@ -24,11 +24,11 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::real::Real;
-use crate::backend::{Backend, BuildInput, Built, Cmd, Effect, Output};
+use crate::backend::{Backend, Built, Cmd, Effect, Output};
 use crate::error::{Error, Result};
+use crate::hostnix::HostModel;
 use crate::install::{POOL, by_id_paths, raw_device_names};
 use crate::log::Logger;
-use crate::model::operator::host_name_problem;
 use crate::probe::{Live, System};
 use crate::secret::Secret;
 
@@ -63,10 +63,6 @@ pub const USER_PROGRAMS: &[&str] = &[
     "systemctl",
 ];
 
-/// Largest host files the helper accepts.
-const MAX_HOST_NIX: usize = 1 << 20;
-const MAX_HARDWARE: usize = 16 << 20;
-
 /// A disk the installer chose, as it read it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,10 +85,13 @@ pub enum Stage {
 pub enum Op {
     /// The hardware report.
     Facter {},
-    /// Build the system and its disk scripts from the host's files.
+    /// Build the system and its disk scripts from the host model: the
+    /// helper renders the host file and reads the hardware itself.
     Build {
-        input: BuildInput,
+        model: Box<HostModel>,
     },
+    /// Write the host files of the helper's own build into the new system.
+    WriteConfig {},
     /// Check the chosen disks again and remember them: the point of no return.
     Arm {
         disks: Vec<ArmDisk>,
@@ -355,6 +354,7 @@ impl Op {
             | Op::PoolImport {}
             | Op::NixosInstall {}
             | Op::InstallBootLoader {}
+            | Op::WriteConfig {}
             | Op::Mkdir { .. } => true,
             Op::WriteFile { path, .. } | Op::Remove { path } => path != KEY_FILE,
             _ => false,
@@ -365,7 +365,7 @@ impl Op {
     fn needs_build(&self) -> bool {
         matches!(
             self,
-            Op::Disko { .. } | Op::NixosInstall {} | Op::StorePathInfo {}
+            Op::Disko { .. } | Op::NixosInstall {} | Op::StorePathInfo {} | Op::WriteConfig {}
         )
     }
 }
@@ -430,23 +430,13 @@ pub fn validate(
     }
     let is_armed = |d: &str| armed.is_some_and(|a| a.disks.iter().any(|x| x.by_id == d));
     match op {
-        Op::Build { input } => {
+        Op::Build { model } => {
             if armed.is_some() {
                 return Err(refused(
                     "the disks are armed; the system can no longer change",
                 ));
             }
-            if let Some(p) = host_name_problem(&input.host) {
-                return Err(refused(format!("the machine name is not valid: {p}")));
-            }
-            if !["facter.json", "hardware.nix"].contains(&input.hardware_name.as_str()) {
-                return Err(refused(
-                    "the hardware is described by facter.json or hardware.nix",
-                ));
-            }
-            if input.host_nix.len() > MAX_HOST_NIX || input.hardware.len() > MAX_HARDWARE {
-                return Err(refused("the host files are too large"));
-            }
+            model.validate().map_err(|e| refused(e.to_string()))?;
         }
         Op::Arm { disks } => {
             if disks.is_empty() || disks.iter().any(|d| !by_id(&d.by_id) || d.size == 0) {
@@ -563,6 +553,7 @@ pub fn validate(
         | Op::Datasets {}
         | Op::NixosInstall {}
         | Op::StorePathInfo {}
+        | Op::WriteConfig {}
         | Op::InstallBootLoader {} => {}
     }
     Ok(())
@@ -714,10 +705,18 @@ fn execute(
     log.line(crate::log::Kind::Command, short(&req.op));
     check_file(&req.op)?;
     Ok(match req.op {
-        Op::Build { input } => {
-            let built = local.build(&input, line)?;
+        Op::Build { model } => {
+            let built = local.build(&model, line)?;
             save(local, "built.json", &built)?;
             Response::Built { built }
+        }
+        Op::WriteConfig {} => {
+            let built = state
+                .built
+                .as_ref()
+                .ok_or_else(|| refused("the helper has built no system yet"))?;
+            local.write_config(built)?;
+            Response::Done
         }
         Op::Arm { disks } => Response::Armed {
             token: arm(&disks, log, local)?,
@@ -767,10 +766,7 @@ fn short(op: &Op) -> String {
             "test a network profile on {}",
             device.as_deref().unwrap_or("any device")
         ),
-        Op::Build { input } => format!(
-            "build the system of {} from default.nix and {}",
-            input.host, input.hardware_name
-        ),
+        Op::Build { model } => format!("build the system of {}", model.host),
         other => format!("{other:?}"),
     }
 }
@@ -926,6 +922,10 @@ mod tests {
             format: "/nix/store/bbb-disko-format".into(),
             mount: "/nix/store/ccc-disko-mount".into(),
             plan: "{}".into(),
+            host: "analytical".into(),
+            host_nix: "{ }".into(),
+            hardware_name: "facter.json".into(),
+            hardware: "{}".into(),
         }
     }
 
@@ -971,7 +971,6 @@ mod tests {
             r#"{"op":{"op":"disko","script":"/nix/store/x-evil"},"token":"t","secret":null}"#,
             r#"{"op":{"op":"nixos-install","system":"/nix/store/x-evil"},"token":"t","secret":null}"#,
             r#"{"op":{"op":"store-path-info","system":"/nix/store/x-evil"},"token":null,"secret":null}"#,
-            r#"{"op":{"op":"build","input":{"host":"a","host_nix":"","hardware_name":"facter.json","hardware":"","download":false,"flake":"/tmp/evil"}},"token":null,"secret":null}"#,
         ] {
             assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
         }
@@ -1034,59 +1033,41 @@ mod tests {
 
     #[test]
     fn the_build_is_fixed_once_the_disks_are_armed() {
-        let input = BuildInput {
-            host: "analytical".into(),
-            host_nix: "{ }".into(),
-            hardware_name: "facter.json".into(),
-            hardware: "{}".into(),
-            download: false,
-        };
-        assert!(
-            check(
-                &req(
-                    Op::Build {
-                        input: input.clone()
-                    },
-                    None
-                ),
-                &state(false, false)
-            )
-            .is_ok()
-        );
-        assert!(
-            check(
-                &req(
-                    Op::Build {
-                        input: input.clone()
-                    },
-                    None
-                ),
-                &state(true, true)
-            )
-            .is_err()
-        );
-        let bad_host = BuildInput {
-            host: "../x".into(),
-            ..input.clone()
-        };
-        assert!(
-            check(
-                &req(Op::Build { input: bad_host }, None),
-                &state(false, false)
-            )
-            .is_err()
-        );
-        let bad_hw = BuildInput {
-            hardware_name: "flake.nix".into(),
-            ..input
-        };
-        assert!(
-            check(
-                &req(Op::Build { input: bad_hw }, None),
-                &state(false, false)
-            )
-            .is_err()
-        );
+        let model = crate::hostnix::tests::model();
+        let build = |m: HostModel| req(Op::Build { model: Box::new(m) }, None);
+        assert!(check(&build(model.clone()), &state(false, false)).is_ok());
+        assert!(check(&build(model.clone()), &state(true, true)).is_err());
+        let mut bad = model.clone();
+        bad.host = "../x".into();
+        assert!(check(&build(bad), &state(false, false)).is_err());
+        let mut bad = model;
+        bad.kernel = "x\"; system.activationScripts.a = \"".into();
+        assert!(check(&build(bad), &state(false, false)).is_err());
+    }
+
+    #[test]
+    fn a_build_from_nix_text_is_refused() {
+        for bad in [
+            r#"{"op":{"op":"build","input":{"host":"a","host_nix":"{ }","hardware_name":"facter.json","hardware":"","download":false}},"token":null,"secret":null}"#,
+            r#"{"op":{"op":"build","model":{"host":"a"},"host_nix":"{ }"},"token":null,"secret":null}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
+        }
+        let mut json = serde_json::to_value(Request {
+            op: Op::Build {
+                model: Box::new(crate::hostnix::tests::model()),
+            },
+            token: None,
+            secret: None,
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<Request>(json.clone()).is_ok());
+        json["op"]["model"]["hardware"] = serde_json::json!("{ }");
+        assert!(serde_json::from_value::<Request>(json).is_err());
+        // Writing the configuration needs the build and the token.
+        assert!(check(&req(Op::WriteConfig {}, Some("t0k3n")), &state(true, false)).is_err());
+        assert!(check(&req(Op::WriteConfig {}, None), &state(true, true)).is_err());
+        assert!(check(&req(Op::WriteConfig {}, Some("t0k3n")), &state(true, true)).is_ok());
     }
 
     #[test]

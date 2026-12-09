@@ -6,6 +6,7 @@ pub mod backend;
 pub mod error;
 pub mod helper;
 pub mod hostgen;
+pub mod hostnix;
 pub mod install;
 pub mod log;
 pub mod model;

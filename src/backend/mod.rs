@@ -10,6 +10,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::hostnix::HostModel;
 use crate::log::{Kind, Logger};
 use crate::model::backup::{SignIn, Target};
 use crate::model::network::WgConfig;
@@ -103,23 +104,8 @@ pub struct WifiTest {
     pub profile: Secret,
 }
 
-/// What the system is built from: the host's files. The flake around them,
-/// the distribution flake and the place of the build are the builder's own.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BuildInput {
-    pub host: String,
-    /// hosts/<host>/default.nix.
-    pub host_nix: String,
-    /// "facter.json" or "hardware.nix".
-    pub hardware_name: String,
-    pub hardware: String,
-    /// Proprietary drivers are on: they may be downloaded.
-    pub download: bool,
-}
-
-/// What the build gave: the system, the disk scripts, and the disk plan
-/// (`disko.devices.disk` as JSON).
+/// What the build gave: the system, the disk scripts, the disk plan
+/// (`disko.devices.disk` as JSON), and the host files it was built from.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Built {
@@ -127,6 +113,12 @@ pub struct Built {
     pub format: String,
     pub mount: String,
     pub plan: String,
+    pub host: String,
+    /// default.nix, rendered from the host model.
+    pub host_nix: String,
+    /// "facter.json" (the builder's own hardware report) or "hardware.nix".
+    pub hardware_name: String,
+    pub hardware: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,8 +154,13 @@ pub trait Backend: Send + Sync {
     /// Signs in to a cloud drive and returns the rclone configuration.
     fn sign_in(&self, target: Target, proton: Option<(&str, &Secret, &str)>) -> Result<SignIn>;
 
-    /// Builds the system and its disk scripts from the host's files.
-    fn build(&self, input: &BuildInput, line: &mut dyn FnMut(&str)) -> Result<Built>;
+    /// Builds the system and its disk scripts from the host model: renders
+    /// the host file, describes the hardware itself, and builds.
+    fn build(&self, model: &HostModel, line: &mut dyn FnMut(&str)) -> Result<Built>;
+
+    /// Writes the host files the system was built from into the new system
+    /// (`/persist/etc/nixos`).
+    fn write_config(&self, built: &Built) -> Result<()>;
 
     /// The point of no return: the chosen disks (by-id path and size) are
     /// checked once more and may be written from now on.
@@ -261,29 +258,42 @@ impl Exec<'_> {
         self.backend.remove_file(path, effect)
     }
 
-    pub fn build(&self, input: &BuildInput) -> Result<Built> {
+    pub fn build(&self, model: &HostModel) -> Result<Built> {
         self.log.line(
             Kind::Command,
             format!(
-                "build the system of {} ({}, {}){}",
-                input.host,
-                "default.nix",
-                input.hardware_name,
-                if input.download {
-                    ", downloads allowed"
+                "build the system of {}{}",
+                model.host,
+                if model.nonfree {
+                    " (proprietary drivers may be downloaded)"
                 } else {
                     ", offline"
                 }
             ),
         );
         let log = self.log;
-        let r = self.backend.build(input, &mut |l: &str| log.text(l));
+        let r = self.backend.build(model, &mut |l: &str| log.text(l));
         match &r {
             Ok(b) => log.text(format!(
-                "system {} · disk scripts {} {}",
-                b.toplevel, b.format, b.mount
+                "system {} · disk scripts {} {} · hardware from {}",
+                b.toplevel, b.format, b.mount, b.hardware_name
             )),
             Err(e) => log.fail(e.to_string()),
+        }
+        r
+    }
+
+    pub fn write_config(&self, built: &Built) -> Result<()> {
+        self.log.line(
+            Kind::Command,
+            format!(
+                "write hosts/{}/default.nix and {} into the new system",
+                built.host, built.hardware_name
+            ),
+        );
+        let r = self.backend.write_config(built);
+        if let Err(e) = &r {
+            self.log.fail(e.to_string());
         }
         r
     }

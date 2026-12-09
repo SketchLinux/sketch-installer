@@ -3,8 +3,9 @@
 //! that are not Nix (password hashes, network profiles, backup keys), which
 //! go to /persist with mode 600 and never into the Nix files.
 
+use crate::hostnix::{self, HostModel};
 use crate::model::backup::Target;
-use crate::model::disks::{Disk, Layout};
+use crate::model::disks::Disk;
 use crate::model::kernel::{self, Machine};
 use crate::model::network::{
     Found, HiddenSecurity, IfaceKind, IpMode, KillSwitch, Security, WgConfig, parse_cidr4,
@@ -14,8 +15,6 @@ use crate::model::operator::Root;
 use crate::model::{Choices, network};
 use crate::secret::Secret;
 
-/// `system.stateVersion` of new installs.
-pub const STATE_VERSION: &str = "26.11";
 /// The distribution flake the host flake follows.
 pub const SKETCH_URL: &str = "github:SketchLinux/sketch/dev";
 pub const NM_DIR: &str = "/persist/etc/NetworkManager/system-connections";
@@ -57,39 +56,7 @@ pub struct File {
     pub note: String,
 }
 
-/// A Nix string literal.
-pub fn nix_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '$' if chars.peek() == Some(&'{') => out.push_str("\\$"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// An attribute name: bare when Nix allows it, quoted otherwise.
-pub fn nix_attr(s: &str) -> String {
-    const KEYWORDS: &[&str] = &[
-        "if", "then", "else", "assert", "with", "let", "in", "rec", "inherit", "or",
-    ];
-    let mut chars = s.chars();
-    let bare = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '\'')
-        && !KEYWORDS.contains(&s);
-    if bare { s.to_string() } else { nix_str(s) }
-}
+pub use crate::hostnix::{STATE_VERSION, nix_attr, nix_str};
 
 impl Input<'_> {
     fn host(&self) -> &str {
@@ -114,208 +81,89 @@ impl Input<'_> {
             .collect()
     }
 
-    /// Sheet 1: region, machine name and the first account.
-    pub fn operator_lines(&self) -> Vec<String> {
+    /// The host as data: what the root helper builds from.
+    pub fn host_model(&self) -> HostModel {
         let o = &self.choices.operator;
         let kb = o.keyboard();
-        let mut v = vec![format!("networking.hostName = {};", nix_str(self.host()))];
-        let variant = if kb.variant.is_empty() {
-            String::new()
-        } else {
-            format!(" variant = {};", nix_str(kb.variant))
-        };
-        v.push(format!(
-            "sketch.keyboard = {{ layout = {};{variant} }};",
-            nix_str(kb.layout)
-        ));
-        match o.zone() {
-            Some(z) => v.push(format!("sketch.timeZone = {};", nix_str(z))),
-            None => v.push("# sketch.timeZone unset: follows the location".into()),
+        let st = &self.choices.storage;
+        let b = &self.choices.backup;
+        let vpn = &self.choices.network.vpn;
+        HostModel {
+            host: o.host_name.clone(),
+            host_id: self.host_id.to_string(),
+            user: o.user_name.clone(),
+            full_name: o.full_name.trim().to_string(),
+            keyboard: hostnix::Keyboard {
+                layout: kb.layout.into(),
+                variant: kb.variant.into(),
+            },
+            time_zone: o.zone().map(str::to_string),
+            locale: o.locale().code.into(),
+            storage: hostnix::Storage {
+                layout: hostnix::LayoutKind::from_layout(st.layout()),
+                disks: self.disk_paths(),
+                esp: match st.esp {
+                    crate::model::disks::EspSize::G1 => hostnix::Esp::G1,
+                    crate::model::disks::EspSize::G2 => hostnix::Esp::G2,
+                    crate::model::disks::EspSize::G4 => hostnix::Esp::G4,
+                },
+                usb_unlock: st.usb_unlock,
+            },
+            kernel: self.kernel().nix().into(),
+            nonfree: self.nonfree,
+            kill_switch: if vpn.on() {
+                vpn.kill.map(|k| k == KillSwitch::Block)
+            } else {
+                None
+            },
+            snapshots: hostnix::Snapshots {
+                hourly: b.local.hourly,
+                daily: b.local.daily,
+                weekly: b.local.weekly,
+            },
+            backup: b
+                .repository(self.host())
+                .map(|repository| hostnix::RemoteBackup {
+                    preset: b.target.preset().map(str::to_string),
+                    repository,
+                    rclone: b.target.rclone().is_some(),
+                    environment: b.target == Target::S3,
+                    daily: b.remote.daily,
+                    weekly: b.remote.weekly,
+                    monthly: b.remote.monthly,
+                }),
         }
-        let loc = o.locale();
-        if loc.code != "en_US.UTF-8" {
-            v.push(format!("i18n.defaultLocale = {};", nix_str(loc.code)));
-        }
-        v.push(String::new());
-        v.push(format!(
-            "sketch.users.{} = sketch.lib.admin {{",
-            nix_attr(self.user())
-        ));
-        v.push(format!("  description = {};", nix_str(o.full_name.trim())));
-        v.push("};".into());
-        v
     }
 
-    /// Sheet 2: the pool. Empty when no disk is picked.
+    /// Sheet 1: region, machine name and the first account.
+    pub fn operator_lines(&self) -> Vec<String> {
+        hostnix::operator_lines(&self.host_model())
+    }
+
+    /// Sheet 2: the pool.
     pub fn storage_lines(&self) -> Vec<String> {
-        let s = &self.choices.storage;
-        let ids = self.disk_paths();
-        let mut v = Vec::new();
-        if ids.is_empty() {
-            v.push("# no disk chosen yet".into());
-            return v;
-        }
-        let quoted: Vec<String> = ids.iter().map(|p| nix_str(p)).collect();
-        match s.layout() {
-            Layout::Single => {
-                let first = quoted.first().cloned().unwrap_or_default();
-                v.push(format!(
-                    "sketch.storage.vdevs = sketch.lib.zfs.single {first};"
-                ));
-            }
-            Layout::Raid10 => {
-                v.push("sketch.storage.vdevs = sketch.lib.zfs.pool [".into());
-                for pair in quoted.chunks(2) {
-                    v.push(format!(
-                        "  (sketch.lib.zfs.vdev.mirror [ {} ])",
-                        pair.join(" ")
-                    ));
-                }
-                v.push("];".into());
-            }
-            l => {
-                let f = match l {
-                    Layout::Stripe => "stripe".to_string(),
-                    Layout::Mirror => "mirror".to_string(),
-                    Layout::RaidZ(p) => format!("raidz {p}"),
-                    _ => "stripe".to_string(),
-                };
-                v.push(format!("sketch.storage.vdevs = sketch.lib.zfs.{f} ["));
-                v.extend(quoted.iter().map(|q| format!("  {q}")));
-                v.push("];".into());
-            }
-        }
-        if s.esp.nix() != "1G" {
-            v.push(format!(
-                "sketch.storage.espSize = {};",
-                nix_str(s.esp.nix())
-            ));
-        }
-        if s.usb_unlock {
-            v.push("sketch.storage.usbUnlock.enable = true;".into());
-        }
-        v
+        hostnix::storage_lines(&self.host_model())
     }
 
     pub fn kernel_lines(&self) -> Vec<String> {
-        self.kernel_lines_with(self.facter)
-    }
-
-    fn kernel_lines_with(&self, facter: bool) -> Vec<String> {
-        let mut v = vec![format!("sketch.kernel = {};", nix_str(self.kernel().nix()))];
-        if facter {
-            v.push("hardware.facter.reportPath = ./facter.json;".into());
-        }
-        if self.nonfree {
-            v.push("sketch.drivers.nonfree = true;".into());
-        }
-        v
+        hostnix::kernel_lines(&self.host_model(), self.facter)
     }
 
     pub fn vpn_lines(&self) -> Vec<String> {
-        let vpn = &self.choices.network.vpn;
-        match (vpn.on(), vpn.kill) {
-            (true, Some(k)) => vec![format!(
-                "sketch.vpn.killSwitch = {};",
-                k == KillSwitch::Block
-            )],
-            _ => Vec::new(),
-        }
+        hostnix::vpn_lines(&self.host_model())
     }
 
     pub fn backup_lines(&self) -> Vec<String> {
-        let b = &self.choices.backup;
-        let mut v = vec![format!(
-            "sketch.snapshots.keep = {{ hourly = {}; daily = {}; weekly = {}; }};",
-            b.local.hourly, b.local.daily, b.local.weekly
-        )];
-        let Some(repo) = b.repository(self.host()) else {
-            return v;
-        };
-        v.push("services.sketch-backup.targets.remote = {".into());
-        if let Some(p) = b.target.preset() {
-            v.push(format!("  preset = {};", nix_str(p)));
-        }
-        v.push(format!("  repository = {};", nix_str(&repo)));
-        v.push(format!(
-            "  passwordFile = {};",
-            nix_str(&format!("{SECRETS}/backup-remote.key"))
-        ));
-        if b.target.rclone().is_some() {
-            v.push(format!(
-                "  rcloneConfigFile = {};",
-                nix_str(&format!("{SECRETS}/rclone.conf"))
-            ));
-        }
-        if b.target == Target::S3 {
-            v.push(format!(
-                "  environmentFile = {};",
-                nix_str(&format!("{SECRETS}/backup-remote.env"))
-            ));
-        }
-        v.push("  zfsDatasets = [".into());
-        v.push(format!(
-            "    {{ name = {}; mountpoint = {}; }}",
-            nix_str("rpool/safe/home"),
-            nix_str("/home")
-        ));
-        v.push(format!(
-            "    {{ name = {}; mountpoint = {}; }}",
-            nix_str("rpool/safe/persist"),
-            nix_str("/persist")
-        ));
-        v.push("  ];".into());
-        v.push(format!(
-            "  keep = [ {} {} {} ];",
-            nix_str(&format!("--keep-daily {}", b.remote.daily)),
-            nix_str(&format!("--keep-weekly {}", b.remote.weekly)),
-            nix_str(&format!("--keep-monthly {}", b.remote.monthly))
-        ));
-        v.push("};".into());
-        v
+        hostnix::backup_lines(&self.host_model())
     }
 
-    /// The whole host file, hosts/<name>/default.nix.
+    /// The whole host file, hosts/<name>/default.nix, as the helper renders it.
     pub fn host_nix(&self) -> String {
-        self.host_nix_with(self.facter)
+        hostnix::render(&self.host_model(), self.facter)
     }
 
-    /// The host file with the hardware described by facter.json, or by a
-    /// generic hardware.nix when nixos-facter did not work.
     pub fn host_nix_with(&self, facter: bool) -> String {
-        let mut v = vec![
-            format!(
-                "# hosts/{}/default.nix — written by the Sketch installer",
-                self.host()
-            ),
-            "{ sketch, ... }:".to_string(),
-            "{".to_string(),
-        ];
-        if !facter {
-            v.push("  imports = [ ./hardware.nix ];".to_string());
-            v.push(String::new());
-        }
-        let mut ops = self.operator_lines().into_iter();
-        // networking.hostName first, then the host id, then the rest.
-        if let Some(first) = ops.next() {
-            v.push(format!("  {first}"));
-        }
-        v.push(format!("  networking.hostId = {};", nix_str(self.host_id)));
-        let indent = |l: String| if l.is_empty() { l } else { format!("  {l}") };
-        v.extend(ops.filter(|l| !l.starts_with('#')).map(indent));
-        v.push(String::new());
-        v.extend(self.storage_lines().into_iter().map(indent));
-        v.push(String::new());
-        v.extend(self.kernel_lines_with(facter).into_iter().map(indent));
-        v.extend(self.vpn_lines().into_iter().map(indent));
-        v.extend(self.backup_lines().into_iter().map(indent));
-        v.push(String::new());
-        v.push(format!(
-            "  system.stateVersion = {};",
-            nix_str(STATE_VERSION)
-        ));
-        v.push("}".to_string());
-        v.join("\n") + "\n"
+        hostnix::render(&self.host_model(), facter)
     }
 
     /// The files that are not Nix, with their contents.
@@ -729,7 +577,7 @@ pub fn host_id() -> String {
 mod tests {
     use super::*;
     use crate::model::backup::SignIn;
-    use crate::model::disks::{DiskKind, EspSize};
+    use crate::model::disks::{DiskKind, EspSize, Layout};
     use crate::model::kernel::{Arch, Kernel, LEVEL2, LEVEL3, LEVEL4, parse_machine};
     use crate::model::network::{Iface, WgSource, WifiNet};
 
