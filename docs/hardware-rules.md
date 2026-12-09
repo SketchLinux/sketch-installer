@@ -12,7 +12,7 @@ distribution, in TOML:
 The tables are data. The installer names no driver and no model in its code;
 it only shows what the tables match and writes one switch into the host file.
 The distribution applies the matched rules itself, from the same report and
-the same tables (`lib/hardware.nix` of SketchLinux/sketch); the installer
+the same tables (`lib/hardware.nix` of SketchLinux/sketch, `dev`); the installer
 matches the same way, so the sheet shows what the installed system will do.
 
 The installer reads the tables from the directory given with
@@ -108,6 +108,10 @@ sheet says that the integrated GPU drives the screen and the other runs on
 demand (PRIME offload).
 
 ### Keys that only the distribution reads
+
+The distribution describes them, and how it applies the rules, in
+[`hardware/README.md`](https://github.com/SketchLinux/sketch/blob/dev/hardware/README.md)
+on its `dev` branch.
 
 The installer accepts these keys, checks their types, and does not use them:
 
