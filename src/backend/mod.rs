@@ -4,6 +4,7 @@
 
 pub mod real;
 pub mod sim;
+pub mod split;
 
 use std::fmt;
 use std::path::Path;
@@ -134,6 +135,17 @@ pub trait Backend: Send + Sync {
     fn test_wireguard(&self, cfg: &WgConfig, profile: &Secret) -> Result<String>;
     /// Signs in to a cloud drive and returns the rclone configuration.
     fn sign_in(&self, target: Target, proton: Option<(&str, &Secret, &str)>) -> Result<SignIn>;
+
+    /// The point of no return: the chosen disks (by-id path and size) are
+    /// checked once more and may be written from now on.
+    fn arm(&self, _disks: &[(String, u64)]) -> Result<()> {
+        Ok(())
+    }
+
+    /// The disks may no longer be written.
+    fn disarm(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Runs commands through a backend and logs every one with its exit code
@@ -218,6 +230,22 @@ impl Exec<'_> {
         self.log
             .line(Kind::Command, format!("rm -f {}", path.display()));
         self.backend.remove_file(path, effect)
+    }
+
+    pub fn arm(&self, disks: &[(String, u64)]) -> Result<()> {
+        let names: Vec<&str> = disks.iter().map(|(d, _)| d.as_str()).collect();
+        self.log
+            .line(Kind::Command, format!("arm the disks {}", names.join(" ")));
+        let r = self.backend.arm(disks);
+        if let Err(e) = &r {
+            self.log.fail(e.to_string());
+        }
+        r
+    }
+
+    pub fn disarm(&self) -> Result<()> {
+        self.log.line(Kind::Command, "disarm the disks");
+        self.backend.disarm()
     }
 
     pub fn read(&self, path: &Path) -> Result<Vec<u8>> {

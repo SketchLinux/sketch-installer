@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod error;
+pub mod helper;
 pub mod hostgen;
 pub mod install;
 pub mod log;

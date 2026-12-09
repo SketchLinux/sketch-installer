@@ -15,6 +15,7 @@ use sketch_draw::pen::{FONT_BYTES, LETTER};
 use sketch_installer::backend::Backend;
 use sketch_installer::backend::real::Real;
 use sketch_installer::backend::sim::{Fault, Sim};
+use sketch_installer::backend::split::Split;
 use sketch_installer::install::Settings;
 use sketch_installer::log::Logger;
 use sketch_installer::model::Sheet;
@@ -86,6 +87,11 @@ struct Args {
     /// test copy is used.
     #[arg(long)]
     hardware_rules: Option<PathBuf>,
+    /// How the root helper is started, with its arguments. The screens run
+    /// as an ordinary user; disks, the pool and the new system are changed
+    /// only by this helper.
+    #[arg(long, num_args = 1.., default_values = ["sudo", "-n", "sketch-installer-helper"])]
+    helper: Vec<String>,
     /// The terminal to open, with its arguments.
     #[arg(long, num_args = 1.., default_values = ["foot"])]
     terminal: Vec<String>,
@@ -173,13 +179,17 @@ fn main() -> std::process::ExitCode {
         None => Arc::new(Live {
             log: log.clone(),
             installer_device: args.installer_device.clone(),
+            helper: args.helper.clone(),
         }),
     };
     let backend: Arc<dyn Backend> = if args.erase_disks {
-        Arc::new(Real {
-            signin_browser: args.signin_browser.clone(),
-            scratch: PathBuf::from("/tmp/sketch-installer"),
-        })
+        Arc::new(Split::new(
+            Real {
+                signin_browser: args.signin_browser.clone(),
+                scratch: PathBuf::from("/tmp/sketch-installer"),
+            },
+            args.helper.clone(),
+        ))
     } else {
         let sim = Sim::dry_run(!args.fast);
         Arc::new(match args.inject_fault {

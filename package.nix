@@ -71,6 +71,15 @@ rustPlatform.buildRustPackage {
           rclone
         ]
       }"
+
+    # The root helper runs only the programs of its fixed operations.
+    wrapProgram "$out/bin/sketch-installer-helper" \
+      --suffix PATH : "${
+        lib.makeBinPath [
+          util-linux
+          gptfdisk
+        ]
+      }"
   '';
 
   meta = {

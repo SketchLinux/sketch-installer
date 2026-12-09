@@ -752,6 +752,15 @@ impl<'a> Installer<'a> {
             .mount_script
             .clone()
             .ok_or_else(|| missing("the mount script"))?;
+        // The point of no return: the helper checks the disks once more
+        // and from now on writes only these.
+        let armed: Vec<(String, u64)> = self
+            .job
+            .disks
+            .iter()
+            .filter_map(|d| d.by_id.clone().map(|id| (id, d.size)))
+            .collect();
+        self.exec.arm(&armed)?;
         // A retry starts from a clean state.
         self.release()?;
         let n = self.job.disks.len().max(1) as f32;
@@ -1069,6 +1078,8 @@ impl<'a> Installer<'a> {
         if open {
             return Err(Error::Check("The pool is still open.".into()));
         }
+        self.exec.disarm()?;
+        self.found.touched_target = false;
         Ok(())
     }
 
@@ -1078,6 +1089,7 @@ impl<'a> Installer<'a> {
         self.log().head("Cleaning up");
         if self.found.touched_target {
             let _ = self.release();
+            let _ = self.exec.disarm();
             self.found.touched_target = false;
         }
         if self.found.key_written {

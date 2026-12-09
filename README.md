@@ -26,6 +26,8 @@ Nothing is written to any disk.
 | `--sketch-flake REF` | The distribution flake on the stick (default `path:/etc/sketch/flake`). |
 | `--stick-log-dir DIR` | A writable directory on the stick; the log is copied there when the install fails. |
 | `--terminal CMD…` | The terminal the rail opens (default `foot`). |
+| `--helper CMD…` | How the root helper is started (default `sudo -n sketch-installer-helper`). |
+| `--hardware-rules DIR` | The distribution's hardware tables. |
 | `--signin-browser CMD` | The program that shows a cloud provider's sign-in page, limited to the hosts given with `--allow`. |
 | `--inject-fault N` | Make operation N of the dry run fail, to see the failure screen. |
 
@@ -49,8 +51,20 @@ Nothing is written to any disk.
 * Every command is logged with its exit code and output. The log is copied
   into the installed system (`/persist/var/log/sketch-install.log`) and onto
   the stick when the install fails.
+* The screens run as an ordinary user, never as root. Everything that needs
+  root (the hardware report, wiping and partitioning the disks, the pool,
+  `nixos-install`, writing under `/mnt`, network test profiles) goes to a
+  separate program, `sketch-installer-helper`, as one typed operation at a
+  time. The helper knows a fixed list of operations, runs no shell, accepts
+  no path outside `/mnt` and the passphrase file, and checks every argument
+  again itself. At the point of no return the installer *arms* the chosen
+  disks: the helper reads them again and gives back a token; every operation
+  that writes a disk needs the token and may name only the armed disks, and a
+  disk script may name no other disk. The helper logs what it runs to
+  `/run/sketch-installer-helper/helper.log`.
 * The screens never act on the machine themselves: a backend trait has a real
-  implementation, a dry-run implementation and a fault-injecting fake. A test
+  implementation (which runs user programs itself and sends the rest to the
+  helper), a dry-run implementation and a fault-injecting fake. A test
   injects a failure into every single operation of an install and checks that
   it stops cleanly and never writes a disk after a failure.
 * The crate denies `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!`
@@ -59,10 +73,13 @@ Nothing is written to any disk.
 
 ## What the live image provides
 
-The installer runs as root on the live image, with `nix`, `nixos-install`,
-`nixos-enter`, `nixos-generate-config`, `zfs`/`zpool` matching the live
-kernel, `lsblk`, `wipefs`, `sgdisk`, `udevadm`, `findmnt` and `mkpasswd` on
-its `PATH`, the distribution flake and the closures it builds in the store,
+The installer runs as the live image's ordinary user. It starts the helper
+with `sudo -n sketch-installer-helper` (change it with `--helper`); the image
+allows that one program, and nothing else, to run as root without a
+password. The helper needs `nix`, `nixos-install`,
+`nixos-enter`, `nixos-facter`, `zfs`/`zpool` matching the live kernel,
+`lsblk`, `wipefs`, `sgdisk`, `udevadm` and `findmnt` on its `PATH`; the
+installer itself needs `nix`, `nixos-generate-config` and `mkpasswd`, the distribution flake and the closures it builds in the store,
 and NetworkManager on the system bus.
 
 ## Development

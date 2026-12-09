@@ -58,6 +58,7 @@ pub struct Op {
 #[derive(Default)]
 struct State {
     ops: Vec<Op>,
+    cmds: Vec<Cmd>,
     files: BTreeMap<PathBuf, Vec<u8>>,
     formatted: bool,
     imported: bool,
@@ -106,6 +107,11 @@ impl Sim {
 
     pub fn ops(&self) -> Vec<Op> {
         self.lock().ops.clone()
+    }
+
+    /// Every command run, in order.
+    pub fn cmds(&self) -> Vec<Cmd> {
+        self.lock().cmds.clone()
     }
 
     pub fn op_count(&self) -> usize {
@@ -424,6 +430,7 @@ impl Backend for Sim {
     }
 
     fn run(&self, cmd: &Cmd, line: &mut dyn FnMut(&str)) -> Result<Output> {
+        self.lock().cmds.push(cmd.clone());
         match self.record(cmd.to_string(), cmd.effect) {
             Some(Fault::Missing) => Err(Error::Spawn {
                 program: cmd.program.clone(),
@@ -519,6 +526,21 @@ impl Backend for Sim {
                 self.lock().files.remove(path);
                 Ok(())
             }
+        }
+    }
+
+    fn arm(&self, disks: &[(String, u64)]) -> Result<()> {
+        let names: Vec<&str> = disks.iter().map(|(d, _)| d.as_str()).collect();
+        match self.record(format!("arm {}", names.join(" ")), Effect::Target) {
+            Some(Fault::Fail | Fault::Missing) => Err(Error::DiskInUse("injected failure".into())),
+            _ => Ok(()),
+        }
+    }
+
+    fn disarm(&self) -> Result<()> {
+        match self.record("disarm".into(), Effect::Live) {
+            Some(Fault::Fail | Fault::Missing) => Err(Error::Check("injected failure".into())),
+            _ => Ok(()),
         }
     }
 

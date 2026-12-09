@@ -47,6 +47,8 @@ const LIVE_MOUNTS: &[&str] = &["/iso", "/run/rootfsbase", "/nix/.ro-store"];
 
 pub struct Live {
     pub log: Logger,
+    /// How `sketch-installer-helper` is started, for what needs root.
+    pub helper: Vec<String>,
     /// The installer stick, when it cannot be found from the mounts.
     pub installer_device: Option<String>,
 }
@@ -392,12 +394,27 @@ impl System for Live {
     }
 
     fn hardware(&self) -> Result<Report> {
-        // nixos-facter reads the hardware as root; the live image gives the
-        // installer's user sudo without a password.
-        let json = if is_root() {
+        // nixos-facter reads the hardware as root: directly when the
+        // installer is root, otherwise through the helper.
+        let json = if is_root() || self.helper.is_empty() {
             self.read("nixos-facter", &[])?
         } else {
-            self.read("sudo", &["-n", "nixos-facter"])?
+            self.log
+                .line(Kind::Command, "nixos-facter (through the helper)");
+            let req = crate::helper::Request {
+                op: crate::helper::Op::Facter,
+                token: None,
+                secret: None,
+            };
+            let out =
+                crate::helper::into_output(crate::helper::call(&self.helper, &req, &mut |_| {})?)?;
+            if !out.ok() {
+                return Err(Error::Probe(format!(
+                    "nixos-facter failed: {}",
+                    out.stderr.trim()
+                )));
+            }
+            out.stdout
         };
         parse_facter(&json)
     }

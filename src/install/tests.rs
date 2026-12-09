@@ -85,7 +85,10 @@ fn run(sim: &Sim, system: &Sample, job: &Job, decision: Decision, cancel_at: Opt
 }
 
 fn is_cleanup(op: &str) -> bool {
-    op.starts_with("umount") || op.starts_with("zpool export") || op == "rm /tmp/zfs.key"
+    op.starts_with("umount")
+        || op.starts_with("zpool export")
+        || op == "rm /tmp/zfs.key"
+        || op == "disarm"
 }
 
 #[test]
@@ -330,6 +333,35 @@ fn without_a_hardware_report_a_generic_hardware_nix_is_written() {
     assert!(
         sim.file("/mnt/persist/etc/nixos/hosts/analytical/facter.json")
             .is_none()
+    );
+}
+
+/// The screens run as an ordinary user: every command of an install either
+/// runs as that user or is exactly one of the helper's operations.
+#[test]
+fn every_privileged_command_is_an_operation_of_the_helper() {
+    let system = Sample::new(SampleCpu::Zen5, true, true);
+    let c = choices();
+    let job = job(&system, &c);
+    let sim = Sim::fake();
+    run(&sim, &system, &job, Decision::StartOver, None);
+    for cmd in sim.cmds() {
+        let op = crate::helper::Op::from_cmd(&cmd);
+        let user = crate::helper::USER_PROGRAMS.contains(&cmd.program.as_str());
+        assert!(
+            op.is_some() || user,
+            "{cmd} is neither a user program nor a helper operation"
+        );
+        assert!(
+            !(user && cmd.effect == Effect::Target && op.is_none()),
+            "{cmd} writes the disks as the user"
+        );
+    }
+    assert!(sim.ops().iter().any(|o| o.what.starts_with("arm ")));
+    assert!(
+        sim.ops()
+            .last()
+            .is_some_and(|o| o.what == "disarm" || o.what.starts_with("zpool list"))
     );
 }
 
