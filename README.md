@@ -23,7 +23,6 @@ Nothing is written to any disk.
 | `--sample zen5\|intel\|old\|spark\|snapdragon` | Show a sample machine (dry run only); `--no-tpm`, `--no-wifi` change it. |
 | `--start film\|fold\|scene-1…7\|finale\|operator\|…\|review\|install` | Open at one screen; `install` starts the dry-run install with example values. |
 | `--example` | Fill in the example values of the design review. |
-| `--sketch-flake REF` | The distribution flake on the stick (default `path:/etc/sketch/flake`). |
 | `--stick-log-dir DIR` | A writable directory on the stick; the log is copied there when the install fails. |
 | `--terminal CMD…` | The terminal the rail opens (default `foot`). |
 | `--helper CMD…` | How the root helper is started (default `sudo -n sketch-installer-helper`). |
@@ -57,7 +56,14 @@ Nothing is written to any disk.
   separate program, `sketch-installer-helper`, as one typed operation at a
   time. The helper knows a fixed list of operations, runs no shell, accepts
   no path outside `/mnt` and the passphrase file, and checks every argument
-  again itself. At the point of no return the installer *arms* the chosen
+  again itself. It never runs a program or a system its caller names: it
+  writes the host's files into a flake of its own under a root-only
+  directory, builds the system and the disk scripts itself (offline, with
+  the distribution flake fixed when the helper is built), and later runs
+  exactly what it built. Its other programs have fixed names, found in a PATH
+  fixed when it is built; it clears the caller's environment, and refuses
+  writes through links that lead out of `/mnt`.
+  At the point of no return the installer *arms* the chosen
   disks: the helper reads them again and gives back a token; every operation
   that writes a disk needs the token and may name only the armed disks, and a
   disk script may name no other disk. The helper logs what it runs to
@@ -76,10 +82,14 @@ Nothing is written to any disk.
 The installer runs as the live image's ordinary user. It starts the helper
 with `sudo -n sketch-installer-helper` (change it with `--helper`); the image
 allows that one program, and nothing else, to run as root without a
-password. The helper needs `nix`, `nixos-install`,
+password. The package's `sketchFlake` argument (default `sketch`, the flake
+registered on the image) names the distribution flake the helper builds
+with. The helper needs `nix`, `nixos-install`,
 `nixos-enter`, `nixos-facter`, `zfs`/`zpool` matching the live kernel,
-`lsblk`, `wipefs`, `sgdisk`, `udevadm` and `findmnt` on its `PATH`; the
-installer itself needs `nix`, `nixos-generate-config` and `mkpasswd`, the distribution flake and the closures it builds in the store,
+`lsblk`, `wipefs`, `sgdisk`, `udevadm` and `findmnt` in
+`/run/current-system/sw/bin`; the installer itself needs `nix`,
+`nixos-generate-config` and `mkpasswd`. The image carries the distribution
+flake and the closures it builds in its store,
 and NetworkManager on the system bus.
 
 ## Development

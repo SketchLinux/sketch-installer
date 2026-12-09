@@ -12,6 +12,9 @@
   util-linux,
   gptfdisk,
   rclone,
+  # The distribution flake the root helper builds the new system with; the
+  # live image registers it as `sketch`.
+  sketchFlake ? "sketch",
 }:
 
 let
@@ -47,6 +50,17 @@ rustPlatform.buildRustPackage {
     wayland
   ];
 
+  # The root helper clears its environment and finds its programs only here.
+  env = {
+    SKETCH_HELPER_PATH = "${
+      lib.makeBinPath [
+        util-linux
+        gptfdisk
+      ]
+    }:/run/wrappers/bin:/run/current-system/sw/bin";
+    SKETCH_HELPER_FLAKE = sketchFlake;
+  };
+
   # The tests use the simulated machine only; they touch no disk.
   doCheck = true;
 
@@ -72,14 +86,6 @@ rustPlatform.buildRustPackage {
         ]
       }"
 
-    # The root helper runs only the programs of its fixed operations.
-    wrapProgram "$out/bin/sketch-installer-helper" \
-      --suffix PATH : "${
-        lib.makeBinPath [
-          util-linux
-          gptfdisk
-        ]
-      }"
   '';
 
   meta = {

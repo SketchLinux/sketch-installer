@@ -402,7 +402,7 @@ impl System for Live {
             self.log
                 .line(Kind::Command, "nixos-facter (through the helper)");
             let req = crate::helper::Request {
-                op: crate::helper::Op::Facter,
+                op: crate::helper::Op::Facter {},
                 token: None,
                 secret: None,
             };

@@ -345,8 +345,14 @@ fn every_privileged_command_is_an_operation_of_the_helper() {
     let job = job(&system, &c);
     let sim = Sim::fake();
     run(&sim, &system, &job, Decision::StartOver, None);
+    let built = crate::backend::Built {
+        toplevel: "/nix/store/0v6sj9cp2wkb4x1q-nixos-system-analytical-26.11".into(),
+        format: "/nix/store/1h3kd9wq8vz7y5m2-disko-format".into(),
+        mount: "/nix/store/2k4ld8xp7qz6n3c1-disko-mount".into(),
+        plan: String::new(),
+    };
     for cmd in sim.cmds() {
-        let op = crate::helper::Op::from_cmd(&cmd);
+        let op = crate::helper::Op::from_cmd(&cmd, Some(&built));
         let user = crate::helper::USER_PROGRAMS.contains(&cmd.program.as_str());
         assert!(
             op.is_some() || user,

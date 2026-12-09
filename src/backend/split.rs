@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use super::real::Real;
-use super::{Backend, Cmd, Effect, Mode, Output, WifiTest};
+use super::{Backend, BuildInput, Built, Cmd, Effect, Mode, Output, WifiTest};
 use crate::error::{Error, Result};
 use crate::helper::{self, ArmDisk, KEY_FILE, Op, ROOT, Request, Response, USER_PROGRAMS};
 use crate::model::backup::{SignIn, Target};
@@ -22,6 +22,8 @@ pub struct Split {
     pub helper: Vec<String>,
     /// The token of the armed disks, once they are armed.
     token: Mutex<Option<String>>,
+    /// What the helper built: only these scripts and this system are run.
+    built: Mutex<Option<Built>>,
 }
 
 impl Split {
@@ -30,7 +32,12 @@ impl Split {
             local,
             helper,
             token: Mutex::new(None),
+            built: Mutex::new(None),
         }
+    }
+
+    fn built(&self) -> MutexGuard<'_, Option<Built>> {
+        self.built.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn token(&self) -> MutexGuard<'_, Option<String>> {
@@ -74,7 +81,8 @@ impl Backend for Split {
     }
 
     fn run(&self, cmd: &Cmd, line: &mut dyn FnMut(&str)) -> Result<Output> {
-        match Op::from_cmd(cmd) {
+        let op = Op::from_cmd(cmd, self.built().as_ref());
+        match op {
             Some(op) => helper::into_output(self.send(op, cmd.stdin.as_ref(), line)?),
             None if USER_PROGRAMS.contains(&cmd.program.as_str()) => self.local.run(cmd, line),
             None => Err(Error::Invalid(format!(
@@ -167,6 +175,22 @@ impl Backend for Split {
         self.local.sign_in(target, proton)
     }
 
+    fn build(&self, input: &BuildInput, line: &mut dyn FnMut(&str)) -> Result<Built> {
+        match self.send(
+            Op::Build {
+                input: input.clone(),
+            },
+            None,
+            line,
+        )? {
+            Response::Built { built } => {
+                *self.built() = Some(built.clone());
+                Ok(built)
+            }
+            other => Err(helper::unexpected(other)),
+        }
+    }
+
     fn arm(&self, disks: &[(String, u64)]) -> Result<()> {
         if self.token().is_some() {
             return Ok(());
@@ -188,7 +212,7 @@ impl Backend for Split {
     }
 
     fn disarm(&self) -> Result<()> {
-        let r = self.done(Op::Disarm);
+        let r = self.done(Op::Disarm {});
         *self.token() = None;
         r
     }

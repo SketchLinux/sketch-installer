@@ -10,8 +10,9 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
-use super::{Backend, Cmd, Effect, Mode, Output, WifiTest};
+use super::{Backend, BuildInput, Built, Cmd, Effect, Mode, Output, WifiTest};
 use crate::error::{Error, Result};
+use crate::hostgen;
 use crate::model::backup::{SignIn, Target};
 use crate::model::network::WgConfig;
 use crate::nm;
@@ -26,6 +27,10 @@ pub struct Real {
     pub signin_browser: String,
     /// Where temporary files of the network tests and sign-ins go.
     pub scratch: PathBuf,
+    /// The PATH programs are found in. The helper sets its own, fixed when
+    /// it was built, and clears the rest of the environment; `None` keeps
+    /// the environment of the installer.
+    pub path: Option<String>,
 }
 
 fn spawn_error(cmd: &Cmd, e: &std::io::Error) -> Error {
@@ -48,8 +53,11 @@ fn push_capped(buf: &mut String, line: &str) {
 }
 
 impl Real {
-    fn command(cmd: &Cmd) -> Command {
+    fn command(&self, cmd: &Cmd) -> Command {
         let mut c = Command::new(&cmd.program);
+        if let Some(path) = &self.path {
+            c.env_clear().env("PATH", path).env("HOME", "/root");
+        }
         c.args(&cmd.args)
             .env("LC_ALL", "C")
             .stdin(if cmd.stdin.is_some() {
@@ -69,7 +77,8 @@ impl Backend for Real {
     }
 
     fn run(&self, cmd: &Cmd, line: &mut dyn FnMut(&str)) -> Result<Output> {
-        let mut child = Self::command(cmd)
+        let mut child = self
+            .command(cmd)
             .spawn()
             .map_err(|e| spawn_error(cmd, &e))?;
         if let (Some(secret), Some(mut stdin)) = (cmd.stdin.clone(), child.stdin.take()) {
@@ -153,13 +162,19 @@ impl Backend for Real {
             .unwrap_or_default();
         let tmp = path.with_file_name(format!(".{name}.sketch-tmp"));
         let write = || -> std::io::Result<()> {
+            // Never write through something left at the temporary name (a
+            // link placed by someone else): remove it, then create the file
+            // anew, which fails if anything appears there in between.
+            match fs::remove_file(&tmp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
             let mut f = OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(mode)
                 .open(&tmp)?;
-            // The mode of an existing temporary file is not changed by open.
             f.set_permissions(fs::Permissions::from_mode(mode))?;
             f.write_all(data)?;
             f.sync_all()?;
@@ -200,6 +215,93 @@ impl Backend for Real {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::io(path, &e)),
         }
+    }
+
+    fn build(&self, input: &BuildInput, line: &mut dyn FnMut(&str)) -> Result<Built> {
+        let dir = Path::new(crate::helper::FLAKE_DIR);
+        if dir.exists() {
+            fs::remove_dir_all(dir).map_err(|e| Error::io(dir, &e))?;
+        }
+        let host_dir = dir.join("hosts").join(&input.host);
+        self.create_dir_all(&host_dir, 0o700, Effect::Live)?;
+        self.create_dir_all(dir, 0o700, Effect::Live)?;
+        self.write_file(
+            &dir.join("flake.nix"),
+            hostgen::flake_nix().as_bytes(),
+            0o600,
+            Effect::Live,
+        )?;
+        self.write_file(
+            &host_dir.join("default.nix"),
+            input.host_nix.as_bytes(),
+            0o600,
+            Effect::Live,
+        )?;
+        self.write_file(
+            &host_dir.join(&input.hardware_name),
+            input.hardware.as_bytes(),
+            0o600,
+            Effect::Live,
+        )?;
+        let attr = |tail: &str| {
+            format!(
+                "path:{}#nixosConfigurations.{}.config.{tail}",
+                dir.display(),
+                hostgen::nix_str(&input.host)
+            )
+        };
+        let nix = |verb: &str, tail: &str, line: &mut dyn FnMut(&str)| -> Result<String> {
+            let mut cmd = Cmd::new(
+                Effect::Live,
+                "nix",
+                &[verb, "--no-write-lock-file", "--override-input", "sketch"],
+            )
+            .arg(crate::helper::SKETCH_FLAKE);
+            cmd = if verb == "build" {
+                cmd.arg("--no-link").arg("--print-out-paths")
+            } else {
+                cmd.arg("--json")
+            };
+            if !input.download {
+                cmd = cmd.arg("--offline");
+            }
+            let out = self.run(&cmd.arg(attr(tail)), line)?;
+            if !out.ok() {
+                return Err(Error::Command {
+                    program: "nix".into(),
+                    code: out.code,
+                    output: out.stderr,
+                });
+            }
+            Ok(out
+                .stdout
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or_default()
+                .to_string())
+        };
+        let store = |tail: &str, line: &mut dyn FnMut(&str)| -> Result<String> {
+            let p = nix("build", tail, line)?;
+            if p.starts_with("/nix/store/") {
+                Ok(p)
+            } else {
+                Err(Error::Check(format!(
+                    "nix build gave no store path for {tail}."
+                )))
+            }
+        };
+        let toplevel = store("system.build.toplevel", line)?;
+        let format = store("system.build.formatScript", line)?;
+        let mount = store("system.build.mountScript", line)?;
+        let plan = nix("eval", "disko.devices.disk", line)?;
+        Ok(Built {
+            toplevel,
+            format,
+            mount,
+            plan,
+        })
     }
 
     fn spawn(&self, cmd: &Cmd) -> Result<()> {
@@ -307,7 +409,8 @@ impl Real {
             "rclone",
             &["authorize", kind, "--auth-no-open-browser"],
         );
-        let mut child = Self::command(&cmd)
+        let mut child = self
+            .command(&cmd)
             .spawn()
             .map_err(|e| spawn_error(&cmd, &e))?;
         let stderr = child.stderr.take();

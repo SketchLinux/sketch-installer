@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use super::{Backend, Cmd, Effect, Mode, Output, WifiTest};
+use super::{Backend, BuildInput, Built, Cmd, Effect, Mode, Output, WifiTest};
 use crate::error::{Error, Result};
 use crate::model::backup::{SignIn, Target};
 use crate::model::network::WgConfig;
@@ -527,6 +527,64 @@ impl Backend for Sim {
                 Ok(())
             }
         }
+    }
+
+    fn build(&self, input: &BuildInput, line: &mut dyn FnMut(&str)) -> Result<Built> {
+        match self.record(format!("build {}", input.host), Effect::Live) {
+            Some(Fault::Fail | Fault::Missing) => {
+                return Err(Error::Command {
+                    program: "nix".into(),
+                    code: 1,
+                    output: "injected failure".into(),
+                });
+            }
+            Some(Fault::Garbage) => {
+                return Ok(Built {
+                    toplevel: String::new(),
+                    format: String::new(),
+                    mount: String::new(),
+                    plan: String::new(),
+                });
+            }
+            None => {}
+        }
+        self.sleep(4500);
+        let disks: Vec<String> = input
+            .host_nix
+            .split('"')
+            .filter(|t| t.starts_with("/dev/disk/by-id/"))
+            .map(str::to_string)
+            .collect();
+        let toplevel = format!(
+            "/nix/store/0v6sj9cp2wkb4x1q-nixos-system-{}-26.11",
+            input.host
+        );
+        let format = "/nix/store/1h3kd9wq8vz7y5m2-disko-format".to_string();
+        let mount = "/nix/store/2k4ld8xp7qz6n3c1-disko-mount".to_string();
+        let mut script = String::from("#!/bin/sh\nset -efux\n");
+        for (i, d) in disks.iter().enumerate() {
+            script.push_str(&format!(
+                "device={d}\nsgdisk --new=1:0:+1G --change-name=1:disk-disk{i}-ESP-disk{i} \"$device\"\n"
+            ));
+        }
+        script.push_str("zpool create -f rpool ...\n");
+        self.lock()
+            .files
+            .insert(PathBuf::from(&format), script.into_bytes());
+        let plan: Vec<String> = disks
+            .iter()
+            .enumerate()
+            .map(|(i, d)| format!("\"disk{i}\":{{\"device\":\"{d}\",\"type\":\"disk\"}}"))
+            .collect();
+        for p in [&toplevel, &format, &mount] {
+            line(p);
+        }
+        Ok(Built {
+            toplevel,
+            format,
+            mount,
+            plan: format!("{{{}}}", plan.join(",")),
+        })
     }
 
     fn arm(&self, disks: &[(String, u64)]) -> Result<()> {

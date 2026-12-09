@@ -2,8 +2,14 @@
 //! root. The installer's screens run as an ordinary user and send it one
 //! typed operation at a time; the helper checks every argument again on its
 //! own side, logs what it runs, and refuses anything that is not on its
-//! list. It runs no shell and touches no path outside the new system's
-//! mount point, the passphrase file and the disks that were armed.
+//! list.
+//!
+//! The helper never runs a program or a system that its caller names. It
+//! builds the new system itself, from the host's files the caller sends,
+//! in a flake of its own under a root-only directory, and records what the
+//! build gave; the disk scripts and `nixos-install` then run exactly those
+//! outputs. Every other program has a fixed name, found in a PATH fixed
+//! when the helper was built.
 //!
 //! Arming is the point of no return: the installer sends the chosen disks,
 //! the helper reads them again itself and, when nothing changed, gives back
@@ -11,16 +17,18 @@
 //! token and may name only the armed disks.
 
 use std::io::{BufRead, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
 use crate::backend::real::Real;
-use crate::backend::{Backend, Cmd, Effect, Output};
+use crate::backend::{Backend, BuildInput, Built, Cmd, Effect, Output};
 use crate::error::{Error, Result};
 use crate::install::{POOL, by_id_paths, raw_device_names};
 use crate::log::Logger;
+use crate::model::operator::host_name_problem;
 use crate::probe::{Live, System};
 use crate::secret::Secret;
 
@@ -28,8 +36,21 @@ use crate::secret::Secret;
 pub const ROOT: &str = "/mnt";
 /// The passphrase file disko reads when it creates the pool.
 pub const KEY_FILE: &str = "/tmp/zfs.key";
-/// The helper's own state (the armed disks) and log, root only.
+/// The helper's own state (the build, the armed disks) and log, root only.
 pub const STATE_DIR: &str = "/run/sketch-installer-helper";
+/// The flake the helper builds the new system from.
+pub const FLAKE_DIR: &str = "/run/sketch-installer-helper/flake";
+/// The distribution flake the build uses, fixed when the helper is built
+/// (the live image registers `sketch` as the flake on the stick).
+pub const SKETCH_FLAKE: &str = match option_env!("SKETCH_HELPER_FLAKE") {
+    Some(f) => f,
+    None => "sketch",
+};
+/// Where the helper finds its programs, fixed when it is built.
+pub const HELPER_PATH: &str = match option_env!("SKETCH_HELPER_PATH") {
+    Some(p) => p,
+    None => "/run/wrappers/bin:/run/current-system/sw/bin",
+};
 /// What `nixos-enter` runs to install the boot loader.
 pub const BOOTLOADER: &str =
     "NIXOS_INSTALL_BOOTLOADER=1 /nix/var/nix/profiles/system/bin/switch-to-configuration boot";
@@ -42,6 +63,10 @@ pub const USER_PROGRAMS: &[&str] = &[
     "systemctl",
 ];
 
+/// Largest host files the helper accepts.
+const MAX_HOST_NIX: usize = 1 << 20;
+const MAX_HARDWARE: usize = 16 << 20;
+
 /// A disk the installer chose, as it read it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,17 +75,29 @@ pub struct ArmDisk {
     pub size: u64,
 }
 
+/// Which disko script of the build to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Stage {
+    Format,
+    Mount,
+}
+
 /// Every operation the helper knows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Op {
     /// The hardware report.
-    Facter,
+    Facter {},
+    /// Build the system and its disk scripts from the host's files.
+    Build {
+        input: BuildInput,
+    },
     /// Check the chosen disks again and remember them: the point of no return.
     Arm {
         disks: Vec<ArmDisk>,
     },
-    Disarm,
+    Disarm {},
     /// The partitions of an armed disk.
     ListParts {
         disk: String,
@@ -73,36 +110,33 @@ pub enum Op {
     Zap {
         disk: String,
     },
-    Settle,
-    /// Run a disko script of the built system.
+    Settle {},
+    /// Run a disko script of the helper's own build.
     Disko {
-        script: String,
+        stage: Stage,
     },
-    Unmount,
+    Unmount {},
     /// `zpool list` of rpool, or of every pool.
     PoolList {
         rpool: bool,
     },
-    PoolExport,
-    PoolImport,
+    PoolExport {},
+    PoolImport {},
     /// Load rpool's key; the passphrase comes as the request's secret.
-    LoadKey,
+    LoadKey {},
     /// `keystatus` or `keylocation` of rpool.
     PoolProperty {
         property: String,
     },
-    Datasets,
+    Datasets {},
     Findmnt {
         path: String,
     },
-    NixosInstall {
-        system: String,
-    },
-    /// The closure of the new system as its own store sees it.
-    StorePathInfo {
-        system: String,
-    },
-    InstallBootLoader,
+    /// Copy the helper's own build into the new system.
+    NixosInstall {},
+    /// The closure of the built system as the new system's store sees it.
+    StorePathInfo {},
+    InstallBootLoader {},
     WriteFile {
         path: String,
         data: Vec<u8>,
@@ -156,6 +190,9 @@ pub enum Response {
     Armed {
         token: String,
     },
+    Built {
+        built: Built,
+    },
     Done,
     Text {
         text: String,
@@ -185,32 +222,38 @@ fn args(cmd: &Cmd) -> Vec<&str> {
 }
 
 impl Op {
-    /// The command an operation runs, if it runs one.
-    pub fn to_cmd(&self) -> Option<Cmd> {
+    /// The command an operation runs, if it runs one. The disko scripts and
+    /// the system come from the helper's own build.
+    pub fn to_cmd(&self, built: Option<&Built>) -> Option<Cmd> {
         let c = |effect, prog: &str, a: &[&str]| Some(Cmd::new(effect, prog, a));
         match self {
-            Op::Facter => c(Effect::Read, "nixos-facter", &[]),
+            Op::Facter {} => c(Effect::Read, "nixos-facter", &[]),
             Op::ListParts { disk } => c(Effect::Read, "lsblk", &["-nrpo", "NAME", disk]),
             Op::Wipe { device } => c(Effect::Target, "wipefs", &["--all", "--force", device]),
             Op::Zap { disk } => c(Effect::Target, "sgdisk", &["--zap-all", disk]),
-            Op::Settle => c(Effect::Read, "udevadm", &["settle"]),
-            Op::Disko { script } => c(Effect::Target, script, &[]),
-            Op::Unmount => c(Effect::Target, "umount", &["-R", ROOT]),
+            Op::Settle {} => c(Effect::Read, "udevadm", &["settle"]),
+            Op::Disko {
+                stage: Stage::Format,
+            } => c(Effect::Target, &built?.format, &[]),
+            Op::Disko {
+                stage: Stage::Mount,
+            } => c(Effect::Target, &built?.mount, &[]),
+            Op::Unmount {} => c(Effect::Target, "umount", &["-R", ROOT]),
             Op::PoolList { rpool: true } => {
                 c(Effect::Read, "zpool", &["list", "-H", "-o", "name", POOL])
             }
             Op::PoolList { rpool: false } => {
                 c(Effect::Read, "zpool", &["list", "-H", "-o", "name"])
             }
-            Op::PoolExport => c(Effect::Target, "zpool", &["export", POOL]),
-            Op::PoolImport => c(Effect::Target, "zpool", &["import", "-N", "-R", ROOT, POOL]),
-            Op::LoadKey => c(Effect::Live, "zfs", &["load-key", POOL]),
+            Op::PoolExport {} => c(Effect::Target, "zpool", &["export", POOL]),
+            Op::PoolImport {} => c(Effect::Target, "zpool", &["import", "-N", "-R", ROOT, POOL]),
+            Op::LoadKey {} => c(Effect::Live, "zfs", &["load-key", POOL]),
             Op::PoolProperty { property } => c(
                 Effect::Read,
                 "zfs",
                 &["get", "-H", "-o", "value", property, POOL],
             ),
-            Op::Datasets => c(
+            Op::Datasets {} => c(
                 Effect::Read,
                 "zfs",
                 &[
@@ -225,7 +268,7 @@ impl Op {
                 ],
             ),
             Op::Findmnt { path } => c(Effect::Read, "findmnt", &["-n", "-o", "TARGET", path]),
-            Op::NixosInstall { system } => c(
+            Op::NixosInstall {} => c(
                 Effect::Target,
                 "nixos-install",
                 &[
@@ -235,10 +278,10 @@ impl Op {
                     "--no-channel-copy",
                     "--no-bootloader",
                     "--system",
-                    system,
+                    &built?.toplevel,
                 ],
             ),
-            Op::StorePathInfo { system } => c(
+            Op::StorePathInfo {} => c(
                 Effect::Read,
                 "nix",
                 &[
@@ -247,10 +290,10 @@ impl Op {
                     "--recursive",
                     "--store",
                     ROOT,
-                    system,
+                    &built?.toplevel,
                 ],
             ),
-            Op::InstallBootLoader => c(
+            Op::InstallBootLoader {} => c(
                 Effect::Target,
                 "nixos-enter",
                 &["--root", ROOT, "-c", BOOTLOADER],
@@ -260,40 +303,43 @@ impl Op {
     }
 
     /// The operation for a command the install runs, if there is one. The
-    /// command must be exactly the operation's command.
-    pub fn from_cmd(cmd: &Cmd) -> Option<Op> {
+    /// command must be exactly the operation's command; a script or a
+    /// system is recognised only as an output of `built`.
+    pub fn from_cmd(cmd: &Cmd, built: Option<&Built>) -> Option<Op> {
         let a = args(cmd);
         let last = || a.last().map(|s| s.to_string()).unwrap_or_default();
-        let candidate = match (cmd.program.as_str(), a.first().copied()) {
-            ("nixos-facter", _) => Op::Facter,
+        let prog = cmd.program.as_str();
+        let candidate = match (prog, a.first().copied()) {
+            ("nixos-facter", _) => Op::Facter {},
             ("lsblk", _) => Op::ListParts { disk: last() },
             ("wipefs", _) => Op::Wipe { device: last() },
             ("sgdisk", _) => Op::Zap { disk: last() },
-            ("udevadm", _) => Op::Settle,
-            ("umount", _) => Op::Unmount,
+            ("udevadm", _) => Op::Settle {},
+            ("umount", _) => Op::Unmount {},
             ("zpool", Some("list")) => Op::PoolList {
                 rpool: a.len() == 5,
             },
-            ("zpool", Some("export")) => Op::PoolExport,
-            ("zpool", Some("import")) => Op::PoolImport,
-            ("zfs", Some("load-key")) => Op::LoadKey,
+            ("zpool", Some("export")) => Op::PoolExport {},
+            ("zpool", Some("import")) => Op::PoolImport {},
+            ("zfs", Some("load-key")) => Op::LoadKey {},
             ("zfs", Some("get")) => Op::PoolProperty {
                 property: a.get(4).map(|s| s.to_string()).unwrap_or_default(),
             },
-            ("zfs", Some("list")) => Op::Datasets,
+            ("zfs", Some("list")) => Op::Datasets {},
             ("findmnt", _) => Op::Findmnt { path: last() },
-            ("nixos-install", _) => Op::NixosInstall { system: last() },
-            ("nix", Some("path-info")) if a.contains(&"--store") => {
-                Op::StorePathInfo { system: last() }
-            }
-            ("nixos-enter", _) => Op::InstallBootLoader,
-            (p, _) if p.starts_with("/nix/store/") && a.is_empty() => Op::Disko {
-                script: p.to_string(),
+            ("nixos-install", _) => Op::NixosInstall {},
+            ("nix", Some("path-info")) if a.contains(&"--store") => Op::StorePathInfo {},
+            ("nixos-enter", _) => Op::InstallBootLoader {},
+            (p, _) if built.is_some_and(|b| b.format == p) => Op::Disko {
+                stage: Stage::Format,
+            },
+            (p, _) if built.is_some_and(|b| b.mount == p) => Op::Disko {
+                stage: Stage::Mount,
             },
             _ => return None,
         };
         let same = candidate
-            .to_cmd()
+            .to_cmd(built)
             .is_some_and(|c| c.program == cmd.program && c.args == cmd.args);
         same.then_some(candidate)
     }
@@ -304,15 +350,23 @@ impl Op {
             Op::Wipe { .. }
             | Op::Zap { .. }
             | Op::Disko { .. }
-            | Op::Unmount
-            | Op::PoolExport
-            | Op::PoolImport
-            | Op::NixosInstall { .. }
-            | Op::InstallBootLoader
+            | Op::Unmount {}
+            | Op::PoolExport {}
+            | Op::PoolImport {}
+            | Op::NixosInstall {}
+            | Op::InstallBootLoader {}
             | Op::Mkdir { .. } => true,
             Op::WriteFile { path, .. } | Op::Remove { path } => path != KEY_FILE,
             _ => false,
         }
+    }
+
+    /// Whether the operation uses the helper's build.
+    fn needs_build(&self) -> bool {
+        matches!(
+            self,
+            Op::Disko { .. } | Op::NixosInstall {} | Op::StorePathInfo {}
+        )
     }
 }
 
@@ -325,15 +379,6 @@ fn under_root(p: &str) -> bool {
         && path
             .components()
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
-}
-
-fn store_path(p: &str) -> bool {
-    let path = Path::new(p);
-    p.starts_with("/nix/store/")
-        && path
-            .components()
-            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
-        && !p.contains(char::is_whitespace)
 }
 
 fn by_id(p: &str) -> bool {
@@ -351,15 +396,24 @@ fn device_name(d: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
-/// Checks a request against the armed disks. `parts` lists the partitions
-/// of a disk, `script` reads a disko script; both run only when needed.
+/// The helper's state that a request is checked against.
+#[derive(Debug, Clone, Default)]
+pub struct State {
+    pub armed: Option<Armed>,
+    pub built: Option<Built>,
+}
+
+/// Checks a request against the helper's state. `parts` lists the
+/// partitions of a disk, `script` reads a script of the build; both run only
+/// when needed.
 pub fn validate(
     req: &Request,
-    armed: Option<&Armed>,
+    state: &State,
     parts: &dyn Fn(&str) -> Result<Vec<String>>,
     script: &dyn Fn(&str) -> Result<String>,
 ) -> Result<()> {
     let op = &req.op;
+    let armed = state.armed.as_ref();
     if op.needs_token() {
         match (armed, &req.token) {
             (Some(a), Some(t)) if *t == a.token => {}
@@ -371,8 +425,29 @@ pub fn validate(
             _ => return Err(refused("the token does not match the armed disks")),
         }
     }
+    if op.needs_build() && state.built.is_none() {
+        return Err(refused("the helper has built no system yet"));
+    }
     let is_armed = |d: &str| armed.is_some_and(|a| a.disks.iter().any(|x| x.by_id == d));
     match op {
+        Op::Build { input } => {
+            if armed.is_some() {
+                return Err(refused(
+                    "the disks are armed; the system can no longer change",
+                ));
+            }
+            if let Some(p) = host_name_problem(&input.host) {
+                return Err(refused(format!("the machine name is not valid: {p}")));
+            }
+            if !["facter.json", "hardware.nix"].contains(&input.hardware_name.as_str()) {
+                return Err(refused(
+                    "the hardware is described by facter.json or hardware.nix",
+                ));
+            }
+            if input.host_nix.len() > MAX_HOST_NIX || input.hardware.len() > MAX_HARDWARE {
+                return Err(refused("the host files are too large"));
+            }
+        }
         Op::Arm { disks } => {
             if disks.is_empty() || disks.iter().any(|d| !by_id(&d.by_id) || d.size == 0) {
                 return Err(refused(
@@ -395,12 +470,9 @@ pub fn validate(
             let ok = if by_id(device) {
                 is_armed(device)
             } else {
-                let armed_disks: Vec<String> = armed
-                    .map(|a| a.disks.iter().map(|d| d.by_id.clone()).collect())
-                    .unwrap_or_default();
                 let mut found = false;
-                for d in &armed_disks {
-                    if parts(d)?.iter().any(|p| p == device) {
+                for d in armed.map(|a| a.disks.clone()).unwrap_or_default() {
+                    if parts(&d.by_id)?.iter().any(|p| p == device) {
                         found = true;
                     }
                 }
@@ -412,13 +484,20 @@ pub fn validate(
                 )));
             }
         }
-        Op::Disko { script: path } => {
-            if !store_path(path) {
-                return Err(refused(format!("{path} is not a script of the store")));
-            }
+        Op::Disko { stage } => {
+            // A second guard on the helper's own script: it may name only
+            // armed disks, and no disk by its kernel name.
+            let built = state
+                .built
+                .as_ref()
+                .ok_or_else(|| refused("the helper has built no system yet"))?;
+            let path = if *stage == Stage::Format {
+                &built.format
+            } else {
+                &built.mount
+            };
             let text = script(path)?;
-            let named = by_id_paths(&text);
-            if let Some(other) = named.iter().find(|d| !is_armed(d)) {
+            if let Some(other) = by_id_paths(&text).iter().find(|d| !is_armed(d)) {
                 return Err(refused(format!(
                     "the script names {other}, which is not armed"
                 )));
@@ -437,11 +516,6 @@ pub fn validate(
         Op::Findmnt { path } | Op::ReadDir { path } => {
             if !under_root(path) {
                 return Err(refused(format!("{path} is not under {ROOT}")));
-            }
-        }
-        Op::NixosInstall { system } | Op::StorePathInfo { system } => {
-            if !store_path(system) {
-                return Err(refused(format!("{system} is not a store path")));
             }
         }
         Op::WriteFile { path, mode, data } => {
@@ -465,7 +539,7 @@ pub fn validate(
                 return Err(refused(format!("{path} (mode {mode:o}) is not allowed")));
             }
         }
-        Op::LoadKey => {
+        Op::LoadKey {} => {
             if req.secret.as_deref().is_none_or(str::is_empty) {
                 return Err(refused("load-key needs the passphrase"));
             }
@@ -479,27 +553,80 @@ pub fn validate(
                 return Err(refused("the test profile is not a NetworkManager profile"));
             }
         }
-        Op::Facter
-        | Op::Disarm
-        | Op::Settle
-        | Op::Unmount
+        Op::Facter {}
+        | Op::Disarm {}
+        | Op::Settle {}
+        | Op::Unmount {}
         | Op::PoolList { .. }
-        | Op::PoolExport
-        | Op::PoolImport
-        | Op::Datasets
-        | Op::InstallBootLoader => {}
+        | Op::PoolExport {}
+        | Op::PoolImport {}
+        | Op::Datasets {}
+        | Op::NixosInstall {}
+        | Op::StorePathInfo {}
+        | Op::InstallBootLoader {} => {}
     }
     Ok(())
 }
 
-// ---------------------------------------------------------------- the helper side
-
-fn state_file() -> PathBuf {
-    Path::new(STATE_DIR).join("armed.json")
+/// A path under `root` must stay there: the deepest part of it that exists,
+/// with every link followed, is under `root`, and the path itself is not a
+/// link.
+pub fn contained(root: &Path, path: &Path) -> Result<()> {
+    let escapes = || {
+        refused(format!(
+            "{} leads outside {}",
+            path.display(),
+            root.display()
+        ))
+    };
+    let root = root.canonicalize().map_err(|e| Error::io(root, &e))?;
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(escapes());
+    }
+    let mut existing = path;
+    while !existing.exists() {
+        existing = existing.parent().ok_or_else(escapes)?;
+    }
+    let real = existing
+        .canonicalize()
+        .map_err(|e| Error::io(existing, &e))?;
+    if real.starts_with(&root) {
+        Ok(())
+    } else {
+        Err(escapes())
+    }
 }
 
-fn load_armed() -> Option<Armed> {
-    serde_json::from_slice(&std::fs::read(state_file()).ok()?).ok()
+/// The passphrase file may be read back only when the helper wrote it: a
+/// regular file owned by root (in the sticky /tmp nobody else can replace it).
+fn own_key_file() -> Result<()> {
+    let m = Path::new(KEY_FILE)
+        .symlink_metadata()
+        .map_err(|e| Error::io(KEY_FILE, &e))?;
+    if m.file_type().is_file() && m.uid() == 0 {
+        Ok(())
+    } else {
+        Err(refused(format!("{KEY_FILE} is not the helper's own file")))
+    }
+}
+
+// ---------------------------------------------------------------- the helper side
+
+fn state_file(name: &str) -> PathBuf {
+    Path::new(STATE_DIR).join(name)
+}
+
+fn load<T: for<'de> Deserialize<'de>>(name: &str) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(state_file(name)).ok()?).ok()
+}
+
+fn save<T: Serialize>(local: &Real, name: &str, value: &T) -> Result<()> {
+    local.create_dir_all(Path::new(STATE_DIR), 0o700, Effect::Live)?;
+    let json = serde_json::to_vec(value).map_err(|e| Error::Bug(e.to_string()))?;
+    local.write_file(&state_file(name), &json, 0o600, Effect::Live)
 }
 
 fn token() -> Result<String> {
@@ -545,19 +672,35 @@ fn arm(disks: &[ArmDisk], log: &Logger, local: &Real) -> Result<String> {
         token: token()?,
         disks: disks.to_vec(),
     };
-    local.create_dir_all(Path::new(STATE_DIR), 0o700, Effect::Live)?;
-    let json = serde_json::to_vec(&armed).map_err(|e| Error::Bug(e.to_string()))?;
-    local.write_file(&state_file(), &json, 0o600, Effect::Live)?;
+    save(local, "armed.json", &armed)?;
     Ok(armed.token)
+}
+
+fn check_file(op: &Op) -> Result<()> {
+    let root = Path::new(ROOT);
+    match op {
+        Op::WriteFile { path, .. } | Op::Remove { path } if path == KEY_FILE => {
+            // Written anew through a temporary file; a link at the name is replaced, not followed.
+            Ok(())
+        }
+        Op::ReadFile { path } if path == KEY_FILE => own_key_file(),
+        Op::WriteFile { path, .. }
+        | Op::Remove { path }
+        | Op::ReadFile { path }
+        | Op::ReadDir { path }
+        | Op::Mkdir { path, .. } => contained(root, Path::new(path)),
+        _ => Ok(()),
+    }
 }
 
 fn execute(
     req: Request,
+    state: &State,
     log: &Logger,
     local: &Real,
     line: &mut dyn FnMut(&str),
 ) -> Result<Response> {
-    if let Some(mut cmd) = req.op.to_cmd() {
+    if let Some(mut cmd) = req.op.to_cmd(state.built.as_ref()) {
         cmd.stdin = req.secret.map(Secret::new);
         log.line(crate::log::Kind::Command, cmd.to_string());
         let out = local.run(&cmd, line)?;
@@ -568,13 +711,19 @@ fn execute(
             stderr: out.stderr,
         });
     }
-    log.line(crate::log::Kind::Command, format!("{:?}", short(&req.op)));
+    log.line(crate::log::Kind::Command, short(&req.op));
+    check_file(&req.op)?;
     Ok(match req.op {
+        Op::Build { input } => {
+            let built = local.build(&input, line)?;
+            save(local, "built.json", &built)?;
+            Response::Built { built }
+        }
         Op::Arm { disks } => Response::Armed {
             token: arm(&disks, log, local)?,
         },
-        Op::Disarm => {
-            local.remove_file(&state_file(), Effect::Live)?;
+        Op::Disarm {} => {
+            local.remove_file(&state_file("armed.json"), Effect::Live)?;
             Response::Done
         }
         Op::WriteFile { path, data, mode } => {
@@ -589,6 +738,7 @@ fn execute(
         },
         Op::Mkdir { path, mode } => {
             local.create_dir_all(Path::new(&path), mode, Effect::Target)?;
+            contained(Path::new(ROOT), Path::new(&path))?;
             Response::Done
         }
         Op::Remove { path } => {
@@ -607,7 +757,7 @@ fn execute(
     })
 }
 
-/// An operation for the log, without file contents.
+/// An operation for the log, without file contents or secrets.
 fn short(op: &Op) -> String {
     match op {
         Op::WriteFile { path, data, mode } => {
@@ -617,6 +767,10 @@ fn short(op: &Op) -> String {
             "test a network profile on {}",
             device.as_deref().unwrap_or("any device")
         ),
+        Op::Build { input } => format!(
+            "build the system of {} from default.nix and {}",
+            input.host, input.hardware_name
+        ),
         other => format!("{other:?}"),
     }
 }
@@ -624,10 +778,11 @@ fn short(op: &Op) -> String {
 /// The helper program: one request on standard input; lines of output as
 /// `l <line>`, then the response as `r <json>` on standard output.
 pub fn main() -> std::process::ExitCode {
-    let log = Logger::open(Path::new(STATE_DIR).join("helper.log"));
+    let log = Logger::open(state_file("helper.log"));
     let local = Real {
         signin_browser: String::new(),
         scratch: PathBuf::from(STATE_DIR),
+        path: Some(HELPER_PATH.to_string()),
     };
     let mut out = std::io::stdout().lock();
     let mut emit = |prefix: &str, s: &str| {
@@ -635,7 +790,7 @@ pub fn main() -> std::process::ExitCode {
         let _ = out.flush();
     };
     let mut input = String::new();
-    let response = match std::io::stdin().take(80 << 20).read_to_string(&mut input) {
+    let response = match std::io::stdin().take(96 << 20).read_to_string(&mut input) {
         Err(e) => Response::Failed {
             message: format!("the request could not be read: {e}"),
         },
@@ -647,7 +802,10 @@ pub fn main() -> std::process::ExitCode {
                 }
             }
             Ok(req) => {
-                let armed = load_armed();
+                let state = State {
+                    armed: load("armed.json"),
+                    built: load("built.json"),
+                };
                 let parts = |disk: &str| -> Result<Vec<String>> {
                     let cmd = Cmd::new(Effect::Read, "lsblk", &["-nrpo", "NAME", disk]);
                     let o = local.run(&cmd, &mut |_| {})?;
@@ -656,14 +814,14 @@ pub fn main() -> std::process::ExitCode {
                 let script = |p: &str| -> Result<String> {
                     Ok(String::from_utf8_lossy(&local.read_file(Path::new(p))?).to_string())
                 };
-                match validate(&req, armed.as_ref(), &parts, &script) {
+                match validate(&req, &state, &parts, &script) {
                     Err(e) => {
                         log.fail(format!("refused {}: {e}", short(&req.op)));
                         Response::Refused {
                             message: e.to_string(),
                         }
                     }
-                    Ok(()) => match execute(req, &log, &local, &mut |l| emit("l", l)) {
+                    Ok(()) => match execute(req, &state, &log, &local, &mut |l| emit("l", l)) {
                         Ok(r) => r,
                         Err(e) => {
                             log.fail(e.to_string());
@@ -762,13 +920,25 @@ pub fn unexpected(r: Response) -> Error {
 mod tests {
     use super::*;
 
-    fn armed() -> Armed {
-        Armed {
-            token: "t0k3n".into(),
-            disks: vec![ArmDisk {
-                by_id: "/dev/disk/by-id/nvme-A".into(),
-                size: 1000,
-            }],
+    fn built() -> Built {
+        Built {
+            toplevel: "/nix/store/aaa-nixos-system".into(),
+            format: "/nix/store/bbb-disko-format".into(),
+            mount: "/nix/store/ccc-disko-mount".into(),
+            plan: "{}".into(),
+        }
+    }
+
+    fn state(armed: bool, with_build: bool) -> State {
+        State {
+            armed: armed.then(|| Armed {
+                token: "t0k3n".into(),
+                disks: vec![ArmDisk {
+                    by_id: "/dev/disk/by-id/nvme-A".into(),
+                    size: 1000,
+                }],
+            }),
+            built: with_build.then(built),
         }
     }
 
@@ -780,10 +950,10 @@ mod tests {
         }
     }
 
-    fn check(r: &Request, a: Option<&Armed>) -> Result<()> {
+    fn check(r: &Request, st: &State) -> Result<()> {
         validate(
             r,
-            a,
+            st,
             &|_| Ok(vec!["/dev/nvme0n1p1".into(), "/dev/nvme0n1p2".into()]),
             &|_| Ok("device=/dev/disk/by-id/nvme-A\nsgdisk /dev/disk/by-id/nvme-A-part1\n".into()),
         )
@@ -796,6 +966,12 @@ mod tests {
             r#"{"op":{"op":"wipe","device":"/dev/sda","extra":1}}"#,
             r#"{"op":{"op":"facter"},"shell":"yes"}"#,
             r#"{"op":{"op":"unmount"},"token":5}"#,
+            // The caller never names a script or a system.
+            r#"{"op":{"op":"disko","stage":"format","script":"/nix/store/x-evil"},"token":"t","secret":null}"#,
+            r#"{"op":{"op":"disko","script":"/nix/store/x-evil"},"token":"t","secret":null}"#,
+            r#"{"op":{"op":"nixos-install","system":"/nix/store/x-evil"},"token":"t","secret":null}"#,
+            r#"{"op":{"op":"store-path-info","system":"/nix/store/x-evil"},"token":null,"secret":null}"#,
+            r#"{"op":{"op":"build","input":{"host":"a","host_nix":"","hardware_name":"facter.json","hardware":"","download":false,"flake":"/tmp/evil"}},"token":null,"secret":null}"#,
         ] {
             assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
         }
@@ -806,23 +982,170 @@ mod tests {
     }
 
     #[test]
+    fn nothing_runs_from_a_build_the_helper_did_not_make() {
+        let disko = req(
+            Op::Disko {
+                stage: Stage::Format,
+            },
+            Some("t0k3n"),
+        );
+        assert!(check(&disko, &state(true, false)).is_err());
+        assert!(check(&disko, &state(true, true)).is_ok());
+        assert!(
+            check(
+                &req(Op::NixosInstall {}, Some("t0k3n")),
+                &state(true, false)
+            )
+            .is_err()
+        );
+        assert!(check(&req(Op::StorePathInfo {}, None), &state(false, false)).is_err());
+        // Commands map to the helper's own outputs only.
+        let b = built();
+        let own = Cmd::new(Effect::Target, &b.format, &[]);
+        assert_eq!(
+            Op::from_cmd(&own, Some(&b)),
+            Some(Op::Disko {
+                stage: Stage::Format
+            })
+        );
+        assert_eq!(
+            Op::from_cmd(
+                &Cmd::new(Effect::Target, "/nix/store/zzz-other", &[]),
+                Some(&b)
+            ),
+            None
+        );
+        assert_eq!(Op::from_cmd(&own, None), None);
+        let other_system = Cmd::new(
+            Effect::Target,
+            "nixos-install",
+            &[
+                "--root",
+                ROOT,
+                "--no-root-passwd",
+                "--no-channel-copy",
+                "--no-bootloader",
+                "--system",
+                "/nix/store/zzz",
+            ],
+        );
+        assert_eq!(Op::from_cmd(&other_system, Some(&b)), None);
+    }
+
+    #[test]
+    fn the_build_is_fixed_once_the_disks_are_armed() {
+        let input = BuildInput {
+            host: "analytical".into(),
+            host_nix: "{ }".into(),
+            hardware_name: "facter.json".into(),
+            hardware: "{}".into(),
+            download: false,
+        };
+        assert!(
+            check(
+                &req(
+                    Op::Build {
+                        input: input.clone()
+                    },
+                    None
+                ),
+                &state(false, false)
+            )
+            .is_ok()
+        );
+        assert!(
+            check(
+                &req(
+                    Op::Build {
+                        input: input.clone()
+                    },
+                    None
+                ),
+                &state(true, true)
+            )
+            .is_err()
+        );
+        let bad_host = BuildInput {
+            host: "../x".into(),
+            ..input.clone()
+        };
+        assert!(
+            check(
+                &req(Op::Build { input: bad_host }, None),
+                &state(false, false)
+            )
+            .is_err()
+        );
+        let bad_hw = BuildInput {
+            hardware_name: "flake.nix".into(),
+            ..input
+        };
+        assert!(
+            check(
+                &req(Op::Build { input: bad_hw }, None),
+                &state(false, false)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn writing_the_disks_needs_the_token_and_only_armed_disks() {
-        let a = armed();
-        let zap = |d: &str| Op::Zap { disk: d.into() };
-        assert!(check(&req(zap("/dev/disk/by-id/nvme-A"), Some("t0k3n")), Some(&a)).is_ok());
-        assert!(check(&req(zap("/dev/disk/by-id/nvme-A"), None), Some(&a)).is_err());
-        assert!(check(&req(zap("/dev/disk/by-id/nvme-A"), Some("wrong")), Some(&a)).is_err());
-        assert!(check(&req(zap("/dev/disk/by-id/nvme-A"), Some("t0k3n")), None).is_err());
-        assert!(check(&req(zap("/dev/disk/by-id/nvme-B"), Some("t0k3n")), Some(&a)).is_err());
-        assert!(check(&req(zap("/dev/sda"), Some("t0k3n")), Some(&a)).is_err());
+        let zap = |d: &str, t| req(Op::Zap { disk: d.into() }, t);
+        assert!(
+            check(
+                &zap("/dev/disk/by-id/nvme-A", Some("t0k3n")),
+                &state(true, false)
+            )
+            .is_ok()
+        );
+        assert!(check(&zap("/dev/disk/by-id/nvme-A", None), &state(true, false)).is_err());
+        assert!(
+            check(
+                &zap("/dev/disk/by-id/nvme-A", Some("wrong")),
+                &state(true, false)
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &zap("/dev/disk/by-id/nvme-A", Some("t0k3n")),
+                &state(false, false)
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &zap("/dev/disk/by-id/nvme-B", Some("t0k3n")),
+                &state(true, false)
+            )
+            .is_err()
+        );
+        assert!(check(&zap("/dev/sda", Some("t0k3n")), &state(true, false)).is_err());
         let wipe = |d: &str| req(Op::Wipe { device: d.into() }, Some("t0k3n"));
-        assert!(check(&wipe("/dev/nvme0n1p2"), Some(&a)).is_ok());
-        assert!(check(&wipe("/dev/sdb1"), Some(&a)).is_err());
+        assert!(check(&wipe("/dev/nvme0n1p2"), &state(true, false)).is_ok());
+        assert!(check(&wipe("/dev/sdb1"), &state(true, false)).is_err());
+    }
+
+    #[test]
+    fn the_helpers_own_script_may_name_only_armed_disks() {
+        let st = state(true, true);
+        let r = req(
+            Op::Disko {
+                stage: Stage::Format,
+            },
+            Some("t0k3n"),
+        );
+        let with =
+            |text: &'static str| validate(&r, &st, &|_| Ok(vec![]), &|_| Ok(text.to_string()));
+        assert!(with("device=/dev/disk/by-id/nvme-A\n").is_ok());
+        assert!(with("device=/dev/disk/by-id/nvme-B\n").is_err());
+        assert!(with("wipefs /dev/sda\n").is_err());
     }
 
     #[test]
     fn paths_stay_under_the_mount_point() {
-        let a = armed();
+        let st = state(true, false);
         let w = |p: &str, mode| {
             req(
                 Op::WriteFile {
@@ -833,12 +1156,12 @@ mod tests {
                 Some("t0k3n"),
             )
         };
-        assert!(check(&w("/mnt/persist/secrets/ada.hash", 0o600), Some(&a)).is_ok());
-        assert!(check(&w("/mnt/../etc/shadow", 0o600), Some(&a)).is_err());
-        assert!(check(&w("/etc/shadow", 0o600), Some(&a)).is_err());
-        assert!(check(&w("/mnt/x", 0o4755), Some(&a)).is_err());
-        assert!(check(&w("/mntx/a", 0o600), Some(&a)).is_err());
-        // The passphrase file is written before the disks are armed.
+        assert!(check(&w("/mnt/persist/secrets/ada.hash", 0o600), &st).is_ok());
+        assert!(check(&w("/mnt/../etc/shadow", 0o600), &st).is_err());
+        assert!(check(&w("/etc/shadow", 0o600), &st).is_err());
+        assert!(check(&w("/mnt/x", 0o4755), &st).is_err());
+        assert!(check(&w("/mntx/a", 0o600), &st).is_err());
+        let none = state(false, false);
         assert!(
             check(
                 &req(
@@ -849,7 +1172,7 @@ mod tests {
                     },
                     None
                 ),
-                None
+                &none
             )
             .is_ok()
         );
@@ -863,7 +1186,7 @@ mod tests {
                     },
                     None
                 ),
-                None
+                &none
             )
             .is_err()
         );
@@ -875,7 +1198,7 @@ mod tests {
                     },
                     None
                 ),
-                None
+                &none
             )
             .is_err()
         );
@@ -887,107 +1210,98 @@ mod tests {
                     },
                     None
                 ),
-                None
-            )
-            .is_err()
-        );
-        assert!(
-            check(
-                &req(
-                    Op::NixosInstall {
-                        system: "/tmp/evil".into()
-                    },
-                    Some("t0k3n")
-                ),
-                Some(&a)
+                &none
             )
             .is_err()
         );
     }
 
     #[test]
-    fn a_disk_script_may_name_only_armed_disks() {
-        let a = armed();
-        let script = |text: &'static str, r: &Request| {
-            validate(r, Some(&a), &|_| Ok(vec![]), &|_| Ok(text.to_string()))
-        };
-        let r = req(
-            Op::Disko {
-                script: "/nix/store/abc-disko-format".into(),
-            },
-            Some("t0k3n"),
-        );
-        assert!(script("device=/dev/disk/by-id/nvme-A\n", &r).is_ok());
-        assert!(script("device=/dev/disk/by-id/nvme-B\n", &r).is_err());
-        assert!(script("wipefs /dev/sda\n", &r).is_err());
+    fn links_out_of_the_mount_point_are_refused() {
+        let base = std::env::temp_dir().join(format!("sketch-helper-test-{}", std::process::id()));
+        let root = base.join("mnt");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("persist")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(outside.join("f"), root.join("persist/link")).unwrap();
+        assert!(contained(&root, &root.join("persist/new-file")).is_ok());
+        assert!(contained(&root, &root.join("persist/new/deeper/file")).is_ok());
+        assert!(contained(&root, &root.join("escape/file")).is_err());
+        assert!(contained(&root, &root.join("escape/new/deeper")).is_err());
+        assert!(contained(&root, &root.join("persist/link")).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
     fn arm_checks_its_disks() {
-        let ok = req(
-            Op::Arm {
-                disks: vec![ArmDisk {
-                    by_id: "/dev/disk/by-id/nvme-A".into(),
-                    size: 1,
-                }],
-            },
-            None,
-        );
-        assert!(check(&ok, None).is_ok());
-        let twice = req(
-            Op::Arm {
-                disks: vec![
-                    ArmDisk {
-                        by_id: "/dev/disk/by-id/nvme-A".into(),
-                        size: 1,
+        let one = |id: &str| ArmDisk {
+            by_id: id.into(),
+            size: 1,
+        };
+        let none = state(false, false);
+        assert!(
+            check(
+                &req(
+                    Op::Arm {
+                        disks: vec![one("/dev/disk/by-id/nvme-A")]
                     },
-                    ArmDisk {
-                        by_id: "/dev/disk/by-id/nvme-A".into(),
-                        size: 1,
+                    None
+                ),
+                &none
+            )
+            .is_ok()
+        );
+        let twice = Op::Arm {
+            disks: vec![one("/dev/disk/by-id/nvme-A"), one("/dev/disk/by-id/nvme-A")],
+        };
+        assert!(check(&req(twice, None), &none).is_err());
+        assert!(
+            check(
+                &req(
+                    Op::Arm {
+                        disks: vec![one("/dev/sda")]
                     },
-                ],
-            },
-            None,
+                    None
+                ),
+                &none
+            )
+            .is_err()
         );
-        assert!(check(&twice, None).is_err());
-        let raw = req(
-            Op::Arm {
-                disks: vec![ArmDisk {
-                    by_id: "/dev/sda".into(),
-                    size: 1,
-                }],
-            },
-            None,
-        );
-        assert!(check(&raw, None).is_err());
     }
 
     #[test]
     fn commands_round_trip_and_others_have_no_operation() {
+        let b = built();
         for op in [
-            Op::Facter,
-            Op::Unmount,
+            Op::Facter {},
+            Op::Unmount {},
             Op::PoolList { rpool: true },
             Op::PoolList { rpool: false },
-            Op::Datasets,
-            Op::InstallBootLoader,
-            Op::NixosInstall {
-                system: "/nix/store/x-nixos-system".into(),
+            Op::Datasets {},
+            Op::InstallBootLoader {},
+            Op::NixosInstall {},
+            Op::StorePathInfo {},
+            Op::Disko {
+                stage: Stage::Mount,
             },
         ] {
-            let cmd = op.to_cmd().unwrap();
-            assert_eq!(Op::from_cmd(&cmd), Some(op));
+            let cmd = op.to_cmd(Some(&b)).unwrap();
+            assert_eq!(Op::from_cmd(&cmd, Some(&b)), Some(op));
         }
         assert_eq!(
-            Op::from_cmd(&Cmd::new(Effect::Target, "zpool", &["destroy", POOL])),
+            Op::from_cmd(
+                &Cmd::new(Effect::Target, "zpool", &["destroy", POOL]),
+                Some(&b)
+            ),
             None
         );
         assert_eq!(
-            Op::from_cmd(&Cmd::new(Effect::Target, "umount", &["-R", "/"])),
+            Op::from_cmd(&Cmd::new(Effect::Target, "umount", &["-R", "/"]), Some(&b)),
             None
         );
         assert_eq!(
-            Op::from_cmd(&Cmd::new(Effect::Target, "sh", &["-c", "x"])),
+            Op::from_cmd(&Cmd::new(Effect::Target, "sh", &["-c", "x"]), Some(&b)),
             None
         );
     }

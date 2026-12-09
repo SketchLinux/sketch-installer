@@ -103,6 +103,32 @@ pub struct WifiTest {
     pub profile: Secret,
 }
 
+/// What the system is built from: the host's files. The flake around them,
+/// the distribution flake and the place of the build are the builder's own.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildInput {
+    pub host: String,
+    /// hosts/<host>/default.nix.
+    pub host_nix: String,
+    /// "facter.json" or "hardware.nix".
+    pub hardware_name: String,
+    pub hardware: String,
+    /// Proprietary drivers are on: they may be downloaded.
+    pub download: bool,
+}
+
+/// What the build gave: the system, the disk scripts, and the disk plan
+/// (`disko.devices.disk` as JSON).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Built {
+    pub toplevel: String,
+    pub format: String,
+    pub mount: String,
+    pub plan: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Real,
@@ -135,6 +161,9 @@ pub trait Backend: Send + Sync {
     fn test_wireguard(&self, cfg: &WgConfig, profile: &Secret) -> Result<String>;
     /// Signs in to a cloud drive and returns the rclone configuration.
     fn sign_in(&self, target: Target, proton: Option<(&str, &Secret, &str)>) -> Result<SignIn>;
+
+    /// Builds the system and its disk scripts from the host's files.
+    fn build(&self, input: &BuildInput, line: &mut dyn FnMut(&str)) -> Result<Built>;
 
     /// The point of no return: the chosen disks (by-id path and size) are
     /// checked once more and may be written from now on.
@@ -230,6 +259,33 @@ impl Exec<'_> {
         self.log
             .line(Kind::Command, format!("rm -f {}", path.display()));
         self.backend.remove_file(path, effect)
+    }
+
+    pub fn build(&self, input: &BuildInput) -> Result<Built> {
+        self.log.line(
+            Kind::Command,
+            format!(
+                "build the system of {} ({}, {}){}",
+                input.host,
+                "default.nix",
+                input.hardware_name,
+                if input.download {
+                    ", downloads allowed"
+                } else {
+                    ", offline"
+                }
+            ),
+        );
+        let log = self.log;
+        let r = self.backend.build(input, &mut |l: &str| log.text(l));
+        match &r {
+            Ok(b) => log.text(format!(
+                "system {} · disk scripts {} {}",
+                b.toplevel, b.format, b.mount
+            )),
+            Err(e) => log.fail(e.to_string()),
+        }
+        r
     }
 
     pub fn arm(&self, disks: &[(String, u64)]) -> Result<()> {

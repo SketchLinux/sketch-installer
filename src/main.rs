@@ -70,9 +70,6 @@ struct Args {
     /// Fill in the example values of the design review.
     #[arg(long)]
     example: bool,
-    /// The distribution flake on the stick.
-    #[arg(long, default_value = "path:/etc/sketch/flake")]
-    sketch_flake: String,
     /// The install log.
     #[arg(long, default_value = "/tmp/sketch-installer/install.log")]
     log: PathBuf,
@@ -187,6 +184,7 @@ fn main() -> std::process::ExitCode {
             Real {
                 signin_browser: args.signin_browser.clone(),
                 scratch: PathBuf::from("/tmp/sketch-installer"),
+                path: None,
             },
             args.helper.clone(),
         ))
@@ -202,8 +200,6 @@ fn main() -> std::process::ExitCode {
         system,
         log,
         settings: Settings {
-            sketch_flake: args.sketch_flake.clone(),
-            work: PathBuf::from("/tmp/sketch-installer"),
             root: PathBuf::from("/mnt"),
             stick_log_dir: args.stick_log_dir.clone(),
         },

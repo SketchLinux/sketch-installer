@@ -12,9 +12,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::backend::{Backend, Cmd, Effect, Exec};
+use crate::backend::{Backend, BuildInput, Cmd, Effect, Exec};
 use crate::error::{Error, Result};
-use crate::hostgen::{self, Data, nix_str};
+use crate::hostgen::{self, Data};
 use crate::log::Logger;
 use crate::model::disks::{Disk, size_text};
 use crate::probe::System;
@@ -36,10 +36,6 @@ pub const DATASETS: &[&str] = &[
 /// Where things are on the live system.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// The distribution flake on the stick, as a flake reference.
-    pub sketch_flake: String,
-    /// A scratch directory for the temporary flake.
-    pub work: PathBuf,
     /// Where the new system is mounted.
     pub root: PathBuf,
     /// A writable place on the stick for the log when the install fails.
@@ -49,8 +45,6 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            sketch_flake: "path:/etc/sketch/flake".into(),
-            work: PathBuf::from("/tmp/sketch-install"),
             root: PathBuf::from("/mnt"),
             stick_log_dir: None,
         }
@@ -187,7 +181,7 @@ impl Step {
     pub fn title(self) -> &'static str {
         match self {
             Step::ReadDisks => "Reading the disks again",
-            Step::WriteHostFiles => "Writing the host files",
+            Step::WriteHostFiles => "Describing the hardware",
             Step::HashPasswords => "Hashing the passwords",
             Step::BuildSystem => "Building the system",
             Step::CheckPlan => "Checking the disk plan",
@@ -226,11 +220,14 @@ impl Step {
         match self {
             Step::ReadDisks => format!("{n} disk{s} · by-id path, size, in use"),
             Step::WriteHostFiles => {
-                format!("hosts/{} · facter.json · in a temporary flake", job.host)
+                format!(
+                    "hosts/{} · facter.json, or a generic hardware.nix",
+                    job.host
+                )
             }
             Step::HashPasswords => "yescrypt · the passwords never reach a file".into(),
             Step::BuildSystem => {
-                "offline, from this stick · the system and the disk scripts".into()
+                "as root, offline, from this stick · the system and the disk scripts".into()
             }
             Step::CheckPlan => format!("disko dry run · only the {n} chosen disk{s}"),
             Step::CheckKey => {
@@ -306,6 +303,8 @@ struct Found {
     hashes: BTreeMap<String, String>,
     toplevel: Option<String>,
     format_script: Option<String>,
+    /// The disk plan as the build evaluated it.
+    plan: Option<String>,
     mount_script: Option<String>,
     paths: usize,
     /// Set when a step past the point of no return has started, so that a
@@ -353,18 +352,6 @@ impl<'a> Installer<'a> {
 
     fn root_s(&self) -> String {
         self.settings.root.display().to_string()
-    }
-
-    fn flake_dir(&self) -> PathBuf {
-        self.settings.work.join("flake")
-    }
-
-    fn attr(&self, tail: &str) -> String {
-        format!(
-            "path:{}#nixosConfigurations.{}.config.{tail}",
-            self.flake_dir().display(),
-            nix_str(&self.job.host)
-        )
     }
 
     /// Runs one step. Panics inside are turned into errors, so a bug in a
@@ -501,25 +488,9 @@ impl<'a> Installer<'a> {
     }
 
     fn write_host_files(&mut self) -> Result<()> {
-        let flake = self.flake_dir();
-        let host_dir = flake.join("hosts").join(&self.job.host);
-        self.exec.mkdir(&host_dir, 0o755, Effect::Live)?;
         let (name, body, host_nix) = self.describe_hardware()?;
-        // A report left by an earlier attempt must not shadow a generic hardware.nix.
-        for other in ["facter.json", "hardware.nix"] {
-            if other != name {
-                self.exec.remove(&host_dir.join(other), Effect::Live)?;
-            }
-        }
-        let files = [
-            (flake.join("flake.nix"), hostgen::flake_nix()),
-            (host_dir.join("default.nix"), host_nix.clone()),
-            (host_dir.join(&name), body.clone()),
-        ];
-        for (p, b) in &files {
-            self.exec.write(p, b.as_bytes(), 0o644, Effect::Live)?;
-            self.verify_file(p, b.as_bytes())?;
-        }
+        self.log()
+            .text(format!("hosts/{}: default.nix and {name}", self.job.host));
         self.found.hardware = Some((name, body, host_nix));
         Ok(())
     }
@@ -555,51 +526,27 @@ impl<'a> Installer<'a> {
         Ok(())
     }
 
-    fn nix_build(&self, tail: &str) -> Result<String> {
-        let attr = self.attr(tail);
-        let cmd = Cmd::new(
-            Effect::Live,
-            "nix",
-            &[
-                "build",
-                "--no-link",
-                "--print-out-paths",
-                "--no-write-lock-file",
-                "--override-input",
-                "sketch",
-            ],
-        )
-        .arg(&self.settings.sketch_flake);
-        // Without proprietary drivers everything is on the stick; with them,
-        // the drivers are downloaded.
-        let cmd = if self.job.nonfree {
-            cmd
-        } else {
-            cmd.arg("--offline")
-        }
-        .arg(attr);
-        let out = self.exec.run(&cmd)?;
-        let path = out
-            .stdout
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or_default();
-        if !path.starts_with("/nix/store/") {
-            return Err(Error::Check(format!(
-                "nix build gave no store path for {tail}."
-            )));
-        }
-        Ok(path.to_string())
-    }
-
     fn build(&mut self, progress: &mut dyn FnMut(f32)) -> Result<()> {
-        let toplevel = self.nix_build("system.build.toplevel")?;
-        progress(0.6);
-        let format = self.nix_build("system.build.formatScript")?;
-        progress(0.75);
-        let mount = self.nix_build("system.build.mountScript")?;
+        let (hardware_name, hardware, host_nix) = self
+            .found
+            .hardware
+            .clone()
+            .ok_or_else(|| missing("the hardware description"))?;
+        let input = BuildInput {
+            host: self.job.host.clone(),
+            host_nix,
+            hardware_name,
+            hardware,
+            // Without proprietary drivers everything is on the stick; with
+            // them, the drivers are downloaded.
+            download: self.job.nonfree,
+        };
+        let built = self.exec.build(&input)?;
+        for p in [&built.toplevel, &built.format, &built.mount] {
+            if !p.starts_with("/nix/store/") {
+                return Err(Error::Check("The build gave no store path.".into()));
+            }
+        }
         progress(0.9);
         let out = self.exec.run(
             &Cmd::new(
@@ -607,7 +554,7 @@ impl<'a> Installer<'a> {
                 "nix",
                 &["path-info", "--offline", "--recursive"],
             )
-            .arg(&toplevel),
+            .arg(&built.toplevel),
         )?;
         let paths = out
             .stdout
@@ -618,11 +565,13 @@ impl<'a> Installer<'a> {
             return Err(Error::Check("The built system has no store paths.".into()));
         }
         self.log().text(format!(
-            "system {toplevel}: {paths} store paths, all on this stick"
+            "system {}: {paths} store paths, all on this stick",
+            built.toplevel
         ));
-        self.found.toplevel = Some(toplevel);
-        self.found.format_script = Some(format);
-        self.found.mount_script = Some(mount);
+        self.found.toplevel = Some(built.toplevel);
+        self.found.format_script = Some(built.format);
+        self.found.mount_script = Some(built.mount);
+        self.found.plan = Some(built.plan);
         self.found.paths = paths;
         Ok(())
     }
@@ -634,23 +583,13 @@ impl<'a> Installer<'a> {
             .iter()
             .filter_map(|d| d.by_id.clone())
             .collect();
-        // The plan as Nix evaluates it: disk0, disk1, ... in pick order.
-        let cmd = Cmd::new(
-            Effect::Read,
-            "nix",
-            &[
-                "eval",
-                "--offline",
-                "--json",
-                "--no-write-lock-file",
-                "--override-input",
-                "sketch",
-            ],
-        )
-        .arg(&self.settings.sketch_flake)
-        .arg(self.attr("disko.devices.disk"));
-        let out = self.exec.run(&cmd)?;
-        let plan: serde_json::Value = serde_json::from_str(out.stdout.trim())
+        // The plan as Nix evaluated it in the build: disk0, disk1, ... in pick order.
+        let plan_text = self
+            .found
+            .plan
+            .clone()
+            .ok_or_else(|| missing("the disk plan"))?;
+        let plan: serde_json::Value = serde_json::from_str(plan_text.trim())
             .map_err(|e| Error::Check(format!("The disk plan could not be read: {e}")))?;
         let obj = plan
             .as_object()
