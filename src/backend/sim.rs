@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::{Backend, Cmd, Effect, Mode, Output, WifiTest};
@@ -73,13 +73,13 @@ pub struct Sim {
 }
 
 impl Sim {
-    pub fn dry_run(pace: bool) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn dry_run(pace: bool) -> Self {
+        Self {
             mode: Mode::DryRun,
             pace,
             fault: None,
             state: Mutex::default(),
-        })
+        }
     }
 
     pub fn fake() -> Self {

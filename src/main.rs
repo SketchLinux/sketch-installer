@@ -14,7 +14,7 @@ use sketch_draw::pen::{FONT_BYTES, LETTER};
 
 use sketch_installer::backend::Backend;
 use sketch_installer::backend::real::Real;
-use sketch_installer::backend::sim::Sim;
+use sketch_installer::backend::sim::{Fault, Sim};
 use sketch_installer::install::Settings;
 use sketch_installer::log::Logger;
 use sketch_installer::model::Sheet;
@@ -93,6 +93,10 @@ struct Args {
     /// Run the dry run at full speed instead of at a watchable pace.
     #[arg(long)]
     fast: bool,
+    /// Make operation number N of the dry run fail, to see how a failure
+    /// is shown (dry run only).
+    #[arg(long, value_name = "N", conflicts_with = "erase_disks")]
+    inject_fault: Option<usize>,
 }
 
 fn start(s: &str) -> Result<Start, String> {
@@ -167,7 +171,11 @@ fn main() -> std::process::ExitCode {
             scratch: PathBuf::from("/tmp/sketch-installer"),
         })
     } else {
-        Sim::dry_run(!args.fast)
+        let sim = Sim::dry_run(!args.fast);
+        Arc::new(match args.inject_fault {
+            Some(n) => sim.with_fault(n, Fault::Fail),
+            None => sim,
+        })
     };
     let config = Config {
         backend,
