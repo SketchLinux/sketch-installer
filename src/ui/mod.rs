@@ -27,6 +27,7 @@ use sketch_installer::install::{self, Decision, Installer, Job, Outcome, Setting
 use sketch_installer::log::Logger;
 use sketch_installer::model::backup::{SignIn, Target};
 use sketch_installer::model::disks::{Disk, EspSize, Layout, Tpm};
+use sketch_installer::model::hardware::{self as hw, Report, Rules};
 use sketch_installer::model::kernel::{Kernel, Machine};
 use sketch_installer::model::network::{
     EapMethod, Found, HiddenSecurity, Inner, IpMode, KillSwitch, Security, WgSource,
@@ -65,6 +66,8 @@ pub struct Config {
     pub crash: Option<String>,
     /// Fill in example values (for reviewing the later sheets).
     pub example: bool,
+    /// The distribution's hardware tables.
+    pub rules: Result<Rules, Error>,
 }
 
 pub enum Loaded<T> {
@@ -89,6 +92,7 @@ pub enum Probe {
     Tpm(Tpm),
     Network(Result<Found, Error>),
     WgFiles(Vec<(String, String)>),
+    Hardware(Result<Report, Error>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +150,7 @@ pub enum Message {
     UsbUnlock(bool),
     // Sheet 3
     Kernel(Kernel),
+    Nonfree(bool),
     // Sheet 4
     PickWifi(String),
     Psk(String),
@@ -293,6 +298,9 @@ pub struct App {
     pub tpm: Tpm,
     pub found: Loaded<Found>,
     pub wg_files: Vec<(String, String)>,
+    pub hardware: Loaded<Report>,
+    pub rules: Option<Rules>,
+    pub rules_error: Option<Error>,
     pub host_id: String,
     pub status_bad: Option<String>,
     pub wifi_test: Test,
@@ -373,6 +381,9 @@ impl App {
             tpm: Tpm::default(),
             found: Loaded::Loading,
             wg_files: Vec::new(),
+            hardware: Loaded::Loading,
+            rules: cfg.rules.clone().ok(),
+            rules_error: cfg.rules.clone().err(),
             host_id: hostgen::host_id(),
             status_bad: None,
             wifi_test: Test::Idle,
@@ -395,8 +406,13 @@ impl App {
 
     fn probe_all(&self, rescan: bool) -> Task<Message> {
         let s = || Arc::clone(&self.cfg.system);
-        let (a, b, c, d, e) = (s(), s(), s(), s(), s());
+        let (a, b, c, d, e, h) = (s(), s(), s(), s(), s(), s());
         Task::batch([
+            blocking(
+                move || h.hardware(),
+                |r| Message::Probed(Probe::Hardware(r)),
+                |e| Message::Probed(Probe::Hardware(Err(e))),
+            ),
             blocking(
                 move || a.disks(),
                 |r| Message::Probed(Probe::Disks(r)),
@@ -573,6 +589,7 @@ impl App {
             Message::Passphrase2(s) => ch.storage.passphrase2 = Secret::new(s),
             Message::UsbUnlock(b) => ch.storage.usb_unlock = b && self.tpm.found.is_some(),
             Message::Kernel(k) => ch.kernel = Some(k),
+            Message::Nonfree(b) => ch.nonfree = b,
             Message::PickWifi(s) => {
                 let n = &mut ch.network;
                 n.wifi = if n.wifi.as_deref() == Some(&s) {
@@ -805,15 +822,22 @@ impl App {
             }
             Probe::Network(Err(e)) => self.found = Loaded::Failed(e),
             Probe::WgFiles(f) => self.wg_files = f,
+            Probe::Hardware(r) => {
+                self.hardware = match r {
+                    Ok(r) => Loaded::Ready(r),
+                    Err(e) => Loaded::Failed(e),
+                };
+            }
         }
-        if self.auto_install && self.input().is_some() {
+        let hardware_read = !matches!(self.hardware, Loaded::Loading);
+        if self.auto_install && hardware_read && self.input().is_some() {
             self.auto_install = false;
             self.confirm = "erase".into();
             self.start_install();
         }
     }
 
-    fn hostgen_input<'a>(
+    pub fn hostgen_input<'a>(
         &'a self,
         disks: &'a [Disk],
         machine: &'a Machine,
@@ -825,7 +849,21 @@ impl App {
             machine,
             found,
             host_id: &self.host_id,
+            // A failed report falls back to a generic hardware.nix.
+            facter: !matches!(self.hardware, Loaded::Failed(_)),
+            nonfree: self
+                .hw_plan()
+                .is_some_and(|p| p.nonfree_on(self.choices.nonfree)),
         }
+    }
+
+    /// The rules of the hardware tables for the GPUs and NPUs of the report.
+    pub fn hw_plan(&self) -> Option<hw::Plan> {
+        Some(hw::plan(
+            self.hardware.get()?,
+            self.rules.as_ref()?,
+            self.choices.nonfree,
+        ))
     }
 
     fn test_wifi(&mut self) -> Task<Message> {

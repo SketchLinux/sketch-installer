@@ -1,0 +1,29 @@
+# Test copy of the distribution's hardware/accelerators.toml (same schema
+# as graphics.toml). The rules apply to NPUs of the hardware report (PCI
+# classes 11 and 12, or devicetree compatible strings).
+
+[[rule]]
+id = "amdxdna"
+priority = 10
+sets = "amdxdna + NPU firmware; /dev/accel for admins"
+match = { vendor = "1022", class = ["11", "12"] }
+
+[[rule]]
+id = "intel-npu"
+priority = 10
+sets = "intel_vpu + NPU firmware + Level Zero driver"
+match = { vendor = "8086", class = ["12"] }
+
+[[rule]]
+id = "qcom-hexagon"
+priority = 5
+sets = "fastrpc kernel driver only"
+match = { compatible = ["qcom,fastrpc"] }
+
+[[rule]]
+id = "qcom-ai-runtime"
+free = false
+priority = 12
+sets = "Qualcomm AI Engine runtime"
+package = "Qualcomm AI Engine runtime for the Hexagon NPU (proprietary)"
+match = { compatible = ["qcom,fastrpc"] }

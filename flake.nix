@@ -16,7 +16,7 @@
     in
     {
       packages = forAllSystems (pkgs: rec {
-        sketch-installer = pkgs.callPackage ./nix/package.nix { };
+        sketch-installer = pkgs.callPackage ./package.nix { };
         default = sketch-installer;
       });
 

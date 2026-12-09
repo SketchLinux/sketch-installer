@@ -1,0 +1,29 @@
+# Test copy of the distribution's hardware/platforms.toml. Platform rules
+# are free and applied automatically; they need no tickbox.
+#
+# Each [[rule]]: id, sets, reason (for quirks), nixos_hardware (a module of
+# nixos-hardware), and match, where every key that is set must match:
+# vendor and product (globs on SMBIOS), chassis (types, lower case),
+# pci (vendor:device ids, any present).
+
+[[rule]]
+id = "asus-rog"
+sets = "asusd + supergfxd · fan curves and charge limit (asusctl)"
+match = { vendor = "ASUSTeK*", product = "*ROG*" }
+
+[[rule]]
+id = "nixos-hardware: asus/flow/gz302"
+sets = "the community module for this model"
+nixos_hardware = "asus-flow-gz302"
+match = { vendor = "ASUSTeK*", product = "*GZ302*" }
+
+[[rule]]
+id = "tablet"
+sets = "rotation and light sensors (iio-sensor-proxy)"
+match = { chassis = ["tablet", "convertible", "detachable"] }
+
+[[rule]]
+id = "quirk: strix-halo-display"
+sets = "amdgpu display flicker workaround (kernel parameters)"
+reason = "Panel self refresh makes the internal display flicker on Strix Halo."
+match = { pci = ["1002:1586"] }

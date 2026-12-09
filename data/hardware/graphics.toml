@@ -1,0 +1,64 @@
+# Test copy of the distribution's hardware/graphics.toml, used by the
+# installer only when the distribution's tables are not found. The rules
+# apply to display controllers of the hardware report (PCI class 03).
+#
+# Each [[rule]]: id, free (default true), priority (higher wins),
+# required (the device works only with it), sets (what it sets up),
+# package (non-free rules: what is installed), and match, where every key
+# that is set must match: vendor (hex), devices (hex list),
+# device_min / device_max (hex), class (hex prefixes), compatible (globs).
+
+[[rule]]
+id = "nvidia-gb10"
+free = false
+required = true
+priority = 30
+sets = "NVIDIA GB10 driver and container toolkit"
+package = "NVIDIA driver for GB10 (open kernel modules, NVIDIA user-space libraries)"
+match = { vendor = "10de", devices = ["2e12"] }
+
+[[rule]]
+id = "nvidia-open"
+free = false
+priority = 20
+sets = "hardware.nvidia.open = true"
+package = "NVIDIA 580 driver (open kernel modules, NVIDIA user-space libraries)"
+match = { vendor = "10de", class = ["0300", "0302"], device_min = "1e00" }
+
+[[rule]]
+id = "nvidia-470"
+free = false
+priority = 15
+sets = "legacy 470 branch"
+package = "NVIDIA 470 legacy driver (proprietary)"
+match = { vendor = "10de", class = ["0300"], device_max = "1dff" }
+
+[[rule]]
+id = "nouveau"
+priority = 5
+sets = "kernel nouveau + Mesa NVK"
+match = { vendor = "10de", class = ["03"] }
+
+[[rule]]
+id = "amdgpu"
+priority = 10
+sets = "amdgpu + Mesa RADV"
+match = { vendor = "1002", class = ["03"] }
+
+[[rule]]
+id = "intel-media"
+priority = 10
+sets = "i915/xe + intel-media-driver"
+match = { vendor = "8086", class = ["0300"], device_min = "1900" }
+
+[[rule]]
+id = "intel-vaapi"
+priority = 9
+sets = "i915 + intel-vaapi-driver (older GPUs)"
+match = { vendor = "8086", class = ["0300"], device_max = "18ff" }
+
+[[rule]]
+id = "freedreno"
+priority = 10
+sets = "msm + Mesa freedreno/turnip"
+match = { compatible = ["qcom,adreno*"] }

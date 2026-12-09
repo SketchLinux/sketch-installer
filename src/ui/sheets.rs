@@ -17,6 +17,7 @@ use sketch_installer::hostgen::{self, Data};
 use sketch_installer::install::{POINT_OF_NO_RETURN, Step};
 use sketch_installer::model::backup::{self, Target};
 use sketch_installer::model::disks::{Disk, EspSize, Layout, size_text};
+use sketch_installer::model::hardware as hw;
 use sketch_installer::model::kernel::{self, Arch, Kernel, Machine};
 use sketch_installer::model::network::{
     EapMethod, Found, HiddenSecurity, IfaceKind, Inner, IpMode, KillSwitch, Security, WgSource,
@@ -1379,6 +1380,32 @@ fn kernel_sheet(app: &App) -> El<'_> {
             "Platform",
             text(m.platform_name.clone()).size(14.5).into(),
         ));
+    let plan = app.hw_plan();
+    if let Some(dmi) = app.hardware.get().and_then(|r| r.dmi.clone()) {
+        table = table.push(mrow(
+            "Model",
+            text(format!("{} · {}", dmi.vendor, dmi.product))
+                .size(14.5)
+                .into(),
+        ));
+    }
+    if let Some(p) = &plan
+        && !p.platforms.is_empty()
+    {
+        let rules = Column::with_children(p.platforms.iter().map(|r| {
+            let mut col = Column::new().push(
+                row![tag(&r.id, c.ink), text(r.sets.clone()).size(13.5)]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            );
+            if let Some(why) = &r.reason {
+                col = col.push(style::label(why.clone(), 11.0, FIG, c.ink2));
+            }
+            col.into()
+        }))
+        .spacing(4);
+        table = table.push(mrow("Platform rules", rules.into()));
+    }
     if m.arch == Arch::X86_64 {
         let lvl = m.level();
         table = table.push(mrow(
@@ -1478,12 +1505,14 @@ fn kernel_sheet(app: &App) -> El<'_> {
             style::note(c, kmsg)
         ]
         .spacing(5),
+        graphics(app, plan.as_ref()),
     ]
     .spacing(12);
-    let mut lines = vec![
-        "# Sheet 3 · Kernel — read from this machine".to_string(),
-        format!("sketch.kernel = \"{}\";", pick.nix()),
-    ];
+    let mut lines = vec!["# Sheet 3 · Kernel — read from this machine".to_string()];
+    match app.input() {
+        Some((d, mm, f)) => lines.extend(app.hostgen_input(&d, &mm, &f).kernel_lines()),
+        None => lines.push(format!("sketch.kernel = \"{}\";", pick.nix())),
+    }
     lines.push("# scheduler: scx_lavd, Gaming (fixed; switch it in the Control Panel)".into());
     let notes: [&str; 2] = if fixed.is_some() {
         [
@@ -1538,6 +1567,208 @@ fn kernel_sheet(app: &App) -> El<'_> {
         "Read from this machine · only kernels its CPU can run are offered"
     };
     sheet_view(app, "KERNEL", sub, split(form, aside), acts)
+}
+
+/// Graphics and accelerators: the GPUs and NPUs of the hardware report with
+/// the rule chosen for each, and the tickbox for proprietary drivers.
+fn graphics<'a>(app: &App, plan: Option<&hw::Plan>) -> El<'a> {
+    let c = &app.c;
+    let mut col = Column::new().spacing(5).push(style::legend(
+        c,
+        "Graphics and accelerators",
+        "detected with nixos-facter · matched against sketch/hardware/*.toml",
+    ));
+    match &app.hardware {
+        Loaded::Loading => return col.push(loading(app, "the hardware report")).into(),
+        Loaded::Failed(e) => {
+            return col
+                .push(style::msg(c, &Msg::bad(format!("nixos-facter did not give a report: {e}"))))
+                .push(style::note(
+                    c,
+                    "The install describes the hardware with a generic hardware.nix instead; graphics and accelerators get the distribution's defaults.",
+                ))
+                .into();
+        }
+        Loaded::Ready(_) => {}
+    }
+    let Some(plan) = plan else {
+        let why = app.rules_error.as_ref().map_or_else(
+            || "The hardware rules are not loaded.".to_string(),
+            |e| e.to_string(),
+        );
+        return col.push(style::msg(c, &Msg::bad(why))).into();
+    };
+    let mut rows = Column::new();
+    for d in &plan.devices {
+        let kind = if d.device.is_display() { "GPU" } else { "NPU" };
+        let rule: El<'_> = match &d.pick {
+            Some(r) => {
+                let mut cc = Column::new()
+                    .push(tag(&r.id, if r.free { c.ink } else { c.hi }))
+                    .push(style::label(r.sets.clone(), 11.0, FIG, c.ink2));
+                if r.free
+                    && let Some(nf) = &d.nonfree
+                {
+                    cc = cc.push(style::label(
+                        format!("non-free: {}", nf.id),
+                        11.0,
+                        FIG,
+                        c.ink2,
+                    ));
+                }
+                cc.spacing(2).into()
+            }
+            None => style::label("no rule: generic", 12.0, FIG, c.ink2),
+        };
+        rows = rows.push(style::cell(
+            row![
+                column![
+                    row![
+                        tag(kind, Colors::tint(c.ink, 0.75)),
+                        style::label(d.device.name.clone(), 14.5, LETTER_BOLD, c.ink)
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    style::label(
+                        format!(
+                            "{} · {} · class {}",
+                            d.device.id(),
+                            d.device.slot,
+                            d.device.class
+                        ),
+                        11.0,
+                        FIG,
+                        c.ink2
+                    ),
+                ]
+                .spacing(2)
+                .width(Length::FillPortion(5)),
+                container(mono(d.device.driver.clone(), 12.0, c.ink)).width(Length::FillPortion(2)),
+                container(rule).width(Length::FillPortion(4)),
+            ]
+            .spacing(10),
+            None,
+            None,
+            Padding::from([5, 8]),
+        ));
+    }
+    if plan.devices.is_empty() {
+        rows = rows.push(container(style::note(c, "The report lists no GPU or NPU.")).padding(8));
+    }
+    if plan.hybrid {
+        rows = rows.push(container(style::note(c, "Two GPUs: the integrated one drives the screen, the NVIDIA one runs on demand (PRIME offload).")).padding(8));
+    }
+    col = col.push(style::boxed(c, rows, c.ink, 0));
+    if let Some(i) = plan.offered {
+        let on = plan.nonfree_on(app.choices.nonfree);
+        let what = plan.nonfree_packages().join(", ");
+        let dev = plan.devices.get(i).map(|d| d.device.clone());
+        let online = app
+            .found
+            .get()
+            .is_some_and(|f| app.choices.network.online(f));
+        let m = if plan.required {
+            Msg::note(format!(
+                "Required on this machine: its hardware works only with the {what}. It is downloaded during the install, or comes with the Sketch image for this hardware."
+            ))
+        } else if on && online {
+            Msg::note(format!(
+                "Installs the {what}, under its vendor's licence. Downloaded during the install."
+            ))
+        } else if on {
+            Msg::bad(format!(
+                "Installs the {what}, under its vendor's licence. It needs a network (sheet 4) to download, or the Sketch image with these drivers."
+            ))
+        } else {
+            let name = dev.as_ref().map(|d| d.name.clone()).unwrap_or_default();
+            let free = plan
+                .devices
+                .get(i)
+                .and_then(|d| d.pick.as_ref())
+                .map(|r| r.sets.clone())
+                .unwrap_or_else(|| "its free driver".into());
+            Msg::note(format!(
+                "Off: only free software. The {name} uses {free}; programs that need the proprietary driver or runtime will not run."
+            ))
+        };
+        col = col.push(style::check(
+            c,
+            "Proprietary drivers for this hardware",
+            on,
+            (!plan.required).then_some(Message::Nonfree),
+        ));
+        col = col.push(style::msg(c, &m));
+    }
+    col.push(style::label(
+        format!("Rules: {}", plan_source(app)),
+        11.0,
+        FIG,
+        c.ink2,
+    ))
+    .into()
+}
+
+/// The Graphics row of the parts list.
+fn graphics_row(app: &App) -> (&'static str, Option<Sheet>, bool, String, String) {
+    let online = app
+        .found
+        .get()
+        .is_some_and(|f| app.choices.network.online(f));
+    match (app.hw_plan(), &app.hardware) {
+        (Some(p), _) => {
+            let on = p.nonfree_on(app.choices.nonfree);
+            let ids: Vec<String> = p
+                .devices
+                .iter()
+                .map(|d| {
+                    d.pick
+                        .as_ref()
+                        .map_or("generic".to_string(), |r| r.id.clone())
+                })
+                .collect();
+            let val = if ids.is_empty() {
+                "none found".to_string()
+            } else {
+                ids.join(" + ")
+            };
+            let sub = format!(
+                "{}{} · from facter.json",
+                if on {
+                    "proprietary drivers on"
+                } else {
+                    "free software only"
+                },
+                if p.hybrid { " · PRIME offload" } else { "" }
+            );
+            (
+                "Graphics",
+                Some(Sheet::Kernel),
+                !(on && !p.required && !online),
+                val,
+                sub,
+            )
+        }
+        (None, Loaded::Failed(_)) => (
+            "Graphics",
+            Some(Sheet::Kernel),
+            true,
+            "distribution defaults".into(),
+            "no hardware report: generic hardware.nix".into(),
+        ),
+        (None, _) => (
+            "Graphics",
+            Some(Sheet::Kernel),
+            true,
+            "—".into(),
+            "the hardware rules are not loaded".into(),
+        ),
+    }
+}
+
+fn plan_source(app: &App) -> String {
+    app.rules
+        .as_ref()
+        .map_or_else(|| "—".to_string(), |r| r.source.clone())
 }
 
 fn kernel_choice<'a>(app: &App, k: Kernel, blocked: Option<String>, on: bool, rec: bool) -> El<'a> {
@@ -3353,6 +3584,7 @@ fn review(app: &App) -> El<'_> {
             kernel.name().to_string(),
             format!("{} · scheduler scx_lavd", kernel.nix()),
         ),
+        graphics_row(app),
         (
             "Network",
             Some(Sheet::Network),
@@ -3557,10 +3789,17 @@ fn review(app: &App) -> El<'_> {
     }
     let host_lines: Vec<String> = input.host_nix().lines().map(str::to_string).collect();
     let mut files: Vec<String> = vec![
-        format!(
-            "hosts/{}/hardware.nix      # from nixos-generate-config",
-            ch.operator.host_name
-        ),
+        if input.facter {
+            format!(
+                "hosts/{}/facter.json       # hardware report, from nixos-facter",
+                ch.operator.host_name
+            )
+        } else {
+            format!(
+                "hosts/{}/hardware.nix      # from nixos-generate-config",
+                ch.operator.host_name
+            )
+        },
         "flake.nix                         # from the Sketch template".into(),
     ];
     for f in input.secret_files() {

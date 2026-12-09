@@ -18,6 +18,7 @@ use sketch_installer::backend::sim::{Fault, Sim};
 use sketch_installer::install::Settings;
 use sketch_installer::log::Logger;
 use sketch_installer::model::Sheet;
+use sketch_installer::model::hardware::Rules;
 use sketch_installer::probe::{Live, Sample, SampleCpu, System};
 
 use ui::film::Content;
@@ -27,6 +28,8 @@ use ui::{App, CRASH_FILE, Config, Start};
 enum Machine {
     Zen5,
     Intel,
+    RyzenAi,
+    Z13,
     Old,
     Spark,
     Snapdragon,
@@ -78,6 +81,11 @@ struct Args {
     /// The installer stick, when it cannot be found from the mounts.
     #[arg(long)]
     installer_device: Option<String>,
+    /// The directory of the distribution's hardware tables (graphics.toml,
+    /// accelerators.toml, platforms.toml). Without it the installer's own
+    /// test copy is used.
+    #[arg(long)]
+    hardware_rules: Option<PathBuf>,
     /// The terminal to open, with its arguments.
     #[arg(long, num_args = 1.., default_values = ["foot"])]
     terminal: Vec<String>,
@@ -154,6 +162,8 @@ fn main() -> std::process::ExitCode {
             let cpu = match m {
                 Machine::Zen5 => SampleCpu::Zen5,
                 Machine::Intel => SampleCpu::Intel,
+                Machine::RyzenAi => SampleCpu::RyzenAi,
+                Machine::Z13 => SampleCpu::Z13,
                 Machine::Old => SampleCpu::Old,
                 Machine::Spark => SampleCpu::Spark,
                 Machine::Snapdragon => SampleCpu::Snapdragon,
@@ -192,6 +202,10 @@ fn main() -> std::process::ExitCode {
         dark: args.theme.map(|t| matches!(t, Theme::Dark)),
         crash,
         example: args.example,
+        rules: match &args.hardware_rules {
+            Some(dir) => Rules::load(dir),
+            None => Rules::builtin(),
+        },
     };
 
     let boot = Mutex::new(Some(config));

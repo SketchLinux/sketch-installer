@@ -15,24 +15,25 @@
 }:
 
 let
-  manifest = (lib.importTOML ../Cargo.toml).package;
+  manifest = (lib.importTOML ./Cargo.toml).package;
 in
 rustPlatform.buildRustPackage {
   pname = manifest.name;
   inherit (manifest) version;
 
   src = lib.fileset.toSource {
-    root = ../.;
+    root = ./.;
     fileset = lib.fileset.unions [
-      ../Cargo.toml
-      ../Cargo.lock
-      ../clippy.toml
-      ../src
+      ./Cargo.toml
+      ./Cargo.lock
+      ./clippy.toml
+      ./src
+      ./data
     ];
   };
 
   cargoLock = {
-    lockFile = ../Cargo.lock;
+    lockFile = ./Cargo.lock;
     # The drawing crate comes from the control panel repository.
     allowBuiltinFetchGit = true;
   };

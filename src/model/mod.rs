@@ -3,6 +3,7 @@
 
 pub mod backup;
 pub mod disks;
+pub mod hardware;
 pub mod kernel;
 pub mod network;
 pub mod operator;
@@ -86,6 +87,8 @@ pub struct Choices {
     pub operator: Operator,
     pub storage: Storage,
     pub kernel: Option<kernel::Kernel>,
+    /// The tickbox for proprietary drivers.
+    pub nonfree: bool,
     pub network: Network,
     pub backup: Backup,
 }

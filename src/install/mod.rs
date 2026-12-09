@@ -69,7 +69,12 @@ pub struct Job {
     pub passphrase2: Secret,
     pub usb_unlock: bool,
     pub kernel: String,
+    /// The host file with facter.json, and with a generic hardware.nix for
+    /// when nixos-facter fails at install time.
     pub host_nix: String,
+    pub host_nix_generic: String,
+    /// Proprietary drivers are on; they are downloaded, so the build needs a network.
+    pub nonfree: bool,
     pub secret_files: Vec<hostgen::File>,
 }
 
@@ -95,6 +100,12 @@ impl Job {
         if !c.backup.check(c.network.online(input.found)).ok {
             return Err(Error::Invalid("Sheet 5 (Backup) is not complete.".into()));
         }
+        if input.nonfree && c.nonfree && !c.network.online(input.found) {
+            return Err(Error::Invalid(
+                "Sheet 3 (Kernel): the proprietary drivers are downloaded during the install. Set up a network on sheet 4, or untick them."
+                    .into(),
+            ));
+        }
         let disks: Vec<Disk> = c.storage.chosen(input.disks).into_iter().cloned().collect();
         if disks.is_empty() || disks.len() != c.storage.picked.len() {
             return Err(Error::Invalid("The chosen disks are not all there.".into()));
@@ -108,7 +119,9 @@ impl Job {
             passphrase2: c.storage.passphrase2.clone(),
             usb_unlock: c.storage.usb_unlock,
             kernel: input.kernel().nix().to_string(),
-            host_nix: input.host_nix(),
+            host_nix: input.host_nix_with(true),
+            host_nix_generic: input.host_nix_with(false),
+            nonfree: input.nonfree,
             secret_files: input.secret_files(),
         })
     }
@@ -193,7 +206,7 @@ impl Step {
     pub fn tool(self) -> &'static str {
         match self {
             Step::ReadDisks | Step::RereadDisks => "lsblk",
-            Step::WriteHostFiles => "nixos-generate-config",
+            Step::WriteHostFiles => "nixos-facter",
             Step::HashPasswords => "mkpasswd",
             Step::BuildSystem => "nix build",
             Step::CheckPlan => "disko",
@@ -212,7 +225,9 @@ impl Step {
         let s = if n == 1 { "" } else { "s" };
         match self {
             Step::ReadDisks => format!("{n} disk{s} · by-id path, size, in use"),
-            Step::WriteHostFiles => format!("hosts/{} · in a temporary flake", job.host),
+            Step::WriteHostFiles => {
+                format!("hosts/{} · facter.json · in a temporary flake", job.host)
+            }
             Step::HashPasswords => "yescrypt · the passwords never reach a file".into(),
             Step::BuildSystem => {
                 "offline, from this stick · the system and the disk scripts".into()
@@ -286,7 +301,8 @@ impl Step {
 /// What the proofs found, for the steps after them.
 #[derive(Debug, Default)]
 struct Found {
-    hardware_nix: Option<String>,
+    /// How the hardware is described: (file name, contents, host file).
+    hardware: Option<(String, String, String)>,
     hashes: BTreeMap<String, String>,
     toplevel: Option<String>,
     format_script: Option<String>,
@@ -446,33 +462,65 @@ impl<'a> Installer<'a> {
         Ok(())
     }
 
+    /// The hardware report of nixos-facter; when it fails, a generic
+    /// hardware.nix from nixos-generate-config, with the reason in the log.
+    fn describe_hardware(&self) -> Result<(String, String, String)> {
+        let facter = self
+            .exec
+            .try_run(&Cmd::new(Effect::Read, "nixos-facter", &[]))?;
+        let report = if facter.ok() {
+            crate::model::hardware::parse_facter(&facter.stdout).map(|_| facter.stdout.clone())
+        } else {
+            Err(Error::Check(format!(
+                "nixos-facter stopped with exit code {}",
+                facter.code
+            )))
+        };
+        match report {
+            Ok(json) => Ok(("facter.json".into(), json, self.job.host_nix.clone())),
+            Err(e) => {
+                self.log().fail(format!(
+                    "no hardware report ({e}); the system is described by a generic hardware.nix instead"
+                ));
+                let hw = self
+                    .exec
+                    .run(&Cmd::new(
+                        Effect::Read,
+                        "nixos-generate-config",
+                        &["--no-filesystems", "--show-hardware-config"],
+                    ))?
+                    .stdout;
+                if !hw.contains('{') {
+                    return Err(Error::Check(
+                        "nixos-generate-config printed no hardware configuration.".into(),
+                    ));
+                }
+                Ok(("hardware.nix".into(), hw, self.job.host_nix_generic.clone()))
+            }
+        }
+    }
+
     fn write_host_files(&mut self) -> Result<()> {
         let flake = self.flake_dir();
         let host_dir = flake.join("hosts").join(&self.job.host);
         self.exec.mkdir(&host_dir, 0o755, Effect::Live)?;
-        let hw = self
-            .exec
-            .run(&Cmd::new(
-                Effect::Read,
-                "nixos-generate-config",
-                &["--no-filesystems", "--show-hardware-config"],
-            ))?
-            .stdout;
-        if !hw.contains('{') {
-            return Err(Error::Check(
-                "nixos-generate-config printed no hardware configuration.".into(),
-            ));
+        let (name, body, host_nix) = self.describe_hardware()?;
+        // A report left by an earlier attempt must not shadow a generic hardware.nix.
+        for other in ["facter.json", "hardware.nix"] {
+            if other != name {
+                self.exec.remove(&host_dir.join(other), Effect::Live)?;
+            }
         }
         let files = [
             (flake.join("flake.nix"), hostgen::flake_nix()),
-            (host_dir.join("default.nix"), self.job.host_nix.clone()),
-            (host_dir.join("hardware.nix"), hw.clone()),
+            (host_dir.join("default.nix"), host_nix.clone()),
+            (host_dir.join(&name), body.clone()),
         ];
-        for (p, body) in &files {
-            self.exec.write(p, body.as_bytes(), 0o644, Effect::Live)?;
-            self.verify_file(p, body.as_bytes())?;
+        for (p, b) in &files {
+            self.exec.write(p, b.as_bytes(), 0o644, Effect::Live)?;
+            self.verify_file(p, b.as_bytes())?;
         }
-        self.found.hardware_nix = Some(hw);
+        self.found.hardware = Some((name, body, host_nix));
         Ok(())
     }
 
@@ -514,7 +562,6 @@ impl<'a> Installer<'a> {
             "nix",
             &[
                 "build",
-                "--offline",
                 "--no-link",
                 "--print-out-paths",
                 "--no-write-lock-file",
@@ -522,7 +569,14 @@ impl<'a> Installer<'a> {
                 "sketch",
             ],
         )
-        .arg(&self.settings.sketch_flake)
+        .arg(&self.settings.sketch_flake);
+        // Without proprietary drivers everything is on the stick; with them,
+        // the drivers are downloaded.
+        let cmd = if self.job.nonfree {
+            cmd
+        } else {
+            cmd.arg("--offline")
+        }
         .arg(attr);
         let out = self.exec.run(&cmd)?;
         let path = out
@@ -913,11 +967,11 @@ impl<'a> Installer<'a> {
 
     fn write_settings(&mut self) -> Result<()> {
         self.ensure_mounted()?;
-        let hw = self
+        let (hw_name, hw, host_nix) = self
             .found
-            .hardware_nix
+            .hardware
             .clone()
-            .ok_or_else(|| missing("the hardware configuration"))?;
+            .ok_or_else(|| missing("the hardware description"))?;
         let host_dir = self.root(&format!("{}/hosts/{}", hostgen::CONFIG_DIR, self.job.host));
         self.exec.mkdir(&host_dir, 0o755, Effect::Target)?;
         self.exec
@@ -938,15 +992,11 @@ impl<'a> Installer<'a> {
                     hostgen::CONFIG_DIR,
                     self.job.host
                 ),
-                self.job.host_nix.clone().into_bytes(),
+                host_nix.into_bytes(),
                 0o644,
             ),
             (
-                format!(
-                    "{}/hosts/{}/hardware.nix",
-                    hostgen::CONFIG_DIR,
-                    self.job.host
-                ),
+                format!("{}/hosts/{}/{hw_name}", hostgen::CONFIG_DIR, self.job.host),
                 hw.into_bytes(),
                 0o644,
             ),

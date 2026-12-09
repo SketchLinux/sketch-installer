@@ -30,6 +30,11 @@ pub struct Input<'a> {
     pub machine: &'a Machine,
     pub found: &'a Found,
     pub host_id: &'a str,
+    /// A nixos-facter report describes the hardware (otherwise a generic
+    /// hardware.nix from nixos-generate-config).
+    pub facter: bool,
+    /// The proprietary drivers are on: ticked, or required by the hardware.
+    pub nonfree: bool,
 }
 
 /// What a file holds when it is written.
@@ -193,7 +198,18 @@ impl Input<'_> {
     }
 
     pub fn kernel_lines(&self) -> Vec<String> {
-        vec![format!("sketch.kernel = {};", nix_str(self.kernel().nix()))]
+        self.kernel_lines_with(self.facter)
+    }
+
+    fn kernel_lines_with(&self, facter: bool) -> Vec<String> {
+        let mut v = vec![format!("sketch.kernel = {};", nix_str(self.kernel().nix()))];
+        if facter {
+            v.push("hardware.facter.reportPath = ./facter.json;".into());
+        }
+        if self.nonfree {
+            v.push("sketch.drivers.nonfree = true;".into());
+        }
+        v
     }
 
     pub fn vpn_lines(&self) -> Vec<String> {
@@ -261,6 +277,12 @@ impl Input<'_> {
 
     /// The whole host file, hosts/<name>/default.nix.
     pub fn host_nix(&self) -> String {
+        self.host_nix_with(self.facter)
+    }
+
+    /// The host file with the hardware described by facter.json, or by a
+    /// generic hardware.nix when nixos-facter did not work.
+    pub fn host_nix_with(&self, facter: bool) -> String {
         let mut v = vec![
             format!(
                 "# hosts/{}/default.nix — written by the Sketch installer",
@@ -268,9 +290,11 @@ impl Input<'_> {
             ),
             "{ sketch, ... }:".to_string(),
             "{".to_string(),
-            "  imports = [ ./hardware.nix ];".to_string(),
-            String::new(),
         ];
+        if !facter {
+            v.push("  imports = [ ./hardware.nix ];".to_string());
+            v.push(String::new());
+        }
         let mut ops = self.operator_lines().into_iter();
         // networking.hostName first, then the host id, then the rest.
         if let Some(first) = ops.next() {
@@ -282,7 +306,7 @@ impl Input<'_> {
         v.push(String::new());
         v.extend(self.storage_lines().into_iter().map(indent));
         v.push(String::new());
-        v.extend(self.kernel_lines().into_iter().map(indent));
+        v.extend(self.kernel_lines_with(facter).into_iter().map(indent));
         v.extend(self.vpn_lines().into_iter().map(indent));
         v.extend(self.backup_lines().into_iter().map(indent));
         v.push(String::new());
@@ -391,33 +415,6 @@ impl Input<'_> {
             ));
         }
         out
-    }
-
-    /// Every file the installer writes, Nix and not, for the review sheet.
-    pub fn config_files(&self, hardware_nix: &str) -> Vec<File> {
-        let text = |path: String, body: String, note: &str| File {
-            path,
-            data: Data::Text(body),
-            mode: 0o644,
-            note: note.to_string(),
-        };
-        vec![
-            text(
-                format!("{CONFIG_DIR}/flake.nix"),
-                flake_nix(),
-                "from the Sketch template",
-            ),
-            text(
-                format!("{CONFIG_DIR}/hosts/{}/default.nix", self.host()),
-                self.host_nix(),
-                "the host, in Nix",
-            ),
-            text(
-                format!("{CONFIG_DIR}/hosts/{}/hardware.nix", self.host()),
-                hardware_nix.to_string(),
-                "from nixos-generate-config",
-            ),
-        ]
     }
 }
 
@@ -777,6 +774,8 @@ mod tests {
             machine: m,
             found,
             host_id: "1a2b3c4d",
+            facter: true,
+            nonfree: false,
         }
         .host_nix()
     }
@@ -909,6 +908,8 @@ mod tests {
             machine: &m,
             found: &found,
             host_id: "1a2b3c4d",
+            facter: true,
+            nonfree: false,
         };
         let nix = input.host_nix();
         assert!(nix.contains("sketch.vpn.killSwitch = true;"));
@@ -948,6 +949,31 @@ mod tests {
                 .contains("[wireguard-peer.xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=]")
         );
         assert!(body.expose().contains("[ipv6]\nmethod=disabled"));
+    }
+
+    #[test]
+    fn the_hardware_is_described_by_facter_or_a_generic_file() {
+        let disks: Vec<Disk> = (0..1).map(disk).collect();
+        let c = choices(1);
+        let m = zen5();
+        let found = Found::default();
+        let mut input = Input {
+            choices: &c,
+            disks: &disks,
+            machine: &m,
+            found: &found,
+            host_id: "1a2b3c4d",
+            facter: true,
+            nonfree: false,
+        };
+        let s = input.host_nix();
+        assert!(s.contains("hardware.facter.reportPath = ./facter.json;"));
+        assert!(!s.contains("hardware.nix") && !s.contains("drivers.nonfree"));
+        input.nonfree = true;
+        let g = input.host_nix_with(false);
+        assert!(g.contains("imports = [ ./hardware.nix ];"));
+        assert!(!g.contains("facter"));
+        assert!(g.contains("sketch.drivers.nonfree = true;"));
     }
 
     #[test]

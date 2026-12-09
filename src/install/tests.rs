@@ -33,6 +33,8 @@ fn job(system: &Sample, c: &Choices) -> Job {
         machine: &machine,
         found: &found,
         host_id: "1a2b3c4d",
+        facter: true,
+        nonfree: false,
     };
     Job::new(&input, &system.tpm()).unwrap()
 }
@@ -296,6 +298,42 @@ fn cancel_before_the_point_of_no_return_leaves_the_disks_and_no_key() {
 }
 
 #[test]
+fn without_a_hardware_report_a_generic_hardware_nix_is_written() {
+    let system = Sample::new(SampleCpu::Zen5, true, true);
+    let c = choices();
+    let job = job(&system, &c);
+    let clean = Sim::fake();
+    run(&clean, &system, &job, Decision::StartOver, None);
+    assert!(
+        clean
+            .file("/mnt/persist/etc/nixos/hosts/analytical/facter.json")
+            .is_some()
+    );
+    let at = clean
+        .ops()
+        .iter()
+        .position(|o| o.what == "nixos-facter")
+        .unwrap();
+    let sim = Sim::fake().with_fault(at, Fault::Fail);
+    let r = run(&sim, &system, &job, Decision::StartOver, None);
+    assert_eq!(r.outcome, Outcome::Installed);
+    let host = String::from_utf8(
+        sim.file("/mnt/persist/etc/nixos/hosts/analytical/default.nix")
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(host.contains("imports = [ ./hardware.nix ];") && !host.contains("facter"));
+    assert!(
+        sim.file("/mnt/persist/etc/nixos/hosts/analytical/hardware.nix")
+            .is_some()
+    );
+    assert!(
+        sim.file("/mnt/persist/etc/nixos/hosts/analytical/facter.json")
+            .is_none()
+    );
+}
+
+#[test]
 fn an_incomplete_sheet_makes_no_job() {
     let system = Sample::new(SampleCpu::Zen5, false, true);
     let mut c = choices();
@@ -309,6 +347,8 @@ fn an_incomplete_sheet_makes_no_job() {
         machine: &machine,
         found: &found,
         host_id: "1a2b3c4d",
+        facter: true,
+        nonfree: false,
     };
     assert!(matches!(
         Job::new(&input, &Tpm::default()),
