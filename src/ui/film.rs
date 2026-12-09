@@ -1,7 +1,7 @@
-//! The opening film: a pen draws a paper plane, which then flies ahead
-//! through seven eras of computing, each drawn as the plane arrives. At the
-//! end the view zooms onto the plane and the name is written on its wings.
-//! The install sheet plays the same eras, one per step.
+//! The film of the install sheet: a paper plane flies ahead through seven
+//! eras of computing, one per group of install steps, each drawn as the
+//! plane arrives. At the end the view zooms onto the plane and "INSTALLED"
+//! is written on its wings. (The opening film is in `opening.rs`.)
 
 use iced::mouse;
 use iced::widget::canvas::{self, Geometry};
@@ -14,116 +14,56 @@ use super::plot::{self, Drawing, Fill, Letter, Line, P, Plot, Shape, ease, fade,
 pub const W: f32 = 1000.0;
 pub const H: f32 = 540.0;
 
-pub const PROLOGUE: f32 = 5200.0;
-pub const SCENE: f32 = 5600.0;
-pub const END: f32 = 6200.0;
-pub const TOTAL: f32 = PROLOGUE + 7.0 * SCENE + END;
-const ERASE: f32 = 450.0;
-/// The plane of the opening drawing, larger than its flying size.
-pub const BIG: f32 = 4.4;
 pub const ZOOM: f32 = 8.6;
 
 pub struct Scene {
     pub title: &'static str,
-    pub sub: &'static str,
-    pub notes: [&'static str; 2],
     pub era: &'static str,
-    pub scale: &'static str,
     pub guide: P,
-    pub icon: &'static str,
     draw: fn(&mut Drawing),
 }
 
 pub const SCENES: [Scene; 7] = [
     Scene {
         title: "CALCULATION",
-        sub: "1946 · Rooms of vacuum tubes compute ballistics tables",
-        notes: [
-            "Programs are wired by hand on plugboards.",
-            "One machine fills a room and draws 150 kW.",
-        ],
         era: "1946",
-        scale: "1 : 40",
         guide: (905.0, 150.0),
-        icon: "tube",
         draw: calculation,
     },
     Scene {
         title: "INTEGRATION",
-        sub: "1971 · A whole processor on one chip of silicon",
-        notes: [
-            "The computer shrinks from a room to a die.",
-            "Thousands of transistors, made at once.",
-        ],
         era: "1971",
-        scale: "20 : 1",
         guide: (870.0, 310.0),
-        icon: "chip",
         draw: integration,
     },
     Scene {
         title: "PERSONAL",
-        sub: "1981 · A computer on every desk",
-        notes: [
-            "One person, one machine, one prompt.",
-            "Software becomes something you buy and own.",
-        ],
         era: "1981",
-        scale: "1 : 5",
         guide: (870.0, 190.0),
-        icon: "desk",
         draw: personal,
     },
     Scene {
         title: "CONNECTED",
-        sub: "1991 · The web links the machines together",
-        notes: [
-            "Every computer becomes a door to the others.",
-            "Packets cross the world in milliseconds.",
-        ],
         era: "1991",
-        scale: "1 : 10⁸",
         guide: (860.0, 420.0),
-        icon: "net",
         draw: connected,
     },
     Scene {
         title: "MOBILE",
-        sub: "2007 · The computer moves into every pocket",
-        notes: [
-            "Touch replaces the keyboard and the mouse.",
-            "Always on, always connected, always with you.",
-        ],
         era: "2007",
-        scale: "2 : 1",
         guide: (880.0, 330.0),
-        icon: "pocket",
         draw: mobile,
     },
     Scene {
         title: "LEARNED",
-        sub: "2017 · Models learn their behaviour from data",
-        notes: [
-            "Attention lets a model weigh every word against every other.",
-            "Programs are trained, not only written.",
-        ],
         era: "2017",
-        scale: "1 : 1",
         guide: (930.0, 190.0),
-        icon: "model",
         draw: learned,
     },
     Scene {
         title: "AGENTS",
-        sub: "2025 · Software that acts on the computer, and asks first",
-        notes: [
-            "The agent plans, acts, checks, and plans again.",
-            "Nothing happens on your machine until you approve it.",
-        ],
         era: "2025",
-        scale: "1 : 1",
         guide: (930.0, 470.0),
-        icon: "agent",
         draw: agents,
     },
 ];
@@ -556,32 +496,6 @@ fn agents(d: &mut Drawing) {
     });
 }
 
-/// The opening drawing: the plane, before it flies.
-fn fold(d: &mut Drawing) {
-    let (cx, cy) = (500.0, 262.0);
-    let k = BIG;
-    let tr = |v: &[P]| -> Vec<P> { v.iter().map(|&(x, y)| (cx + x * k, cy + y * k)).collect() };
-    let mut wing = tr(&WING);
-    if let Some(&f) = wing.first() {
-        wing.push(f);
-    }
-    d.papered(wing, Line::Ink);
-    d.stroke(tr(&KEEL), Line::Ink);
-    for c in CREASES {
-        d.stroke(tr(&c), Line::Thin);
-    }
-    d.dim_h(
-        cx - 30.0 * k,
-        cx + 34.0 * k,
-        cy + 20.0 * k + 42.0,
-        "A4 · 210 × 297 mm",
-    );
-    d.callout("1", cx + 4.0 * k, cy - 3.3 * k, 760.0, 120.0);
-    d.t(780.0, 125.0, "FOLD, THEN CREASE", Letter::Dim, Align::Left);
-    d.callout("2", cx - 22.0 * k, cy - 15.0 * k, 250.0, 110.0);
-    d.t(230.0, 80.0, "THE WINGS", Letter::Dim, Align::Right);
-}
-
 fn finale(d: &mut Drawing, installed: bool) {
     if installed {
         d.t(
@@ -641,15 +555,6 @@ pub struct Pose {
     /// Heading in degrees.
     pub a: f32,
     pub s: f32,
-}
-
-impl Pose {
-    pub const START: Pose = Pose {
-        x: 500.0,
-        y: 262.0,
-        a: 0.0,
-        s: BIG,
-    };
 }
 
 /// A flight along a gentle arc, banking with the curve.
@@ -748,7 +653,6 @@ impl Flight {
 /// What the stage shows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Content {
-    Fold,
     Scene(usize),
     Finale { installed: bool },
 }
@@ -757,7 +661,6 @@ impl Content {
     fn drawing(self) -> Drawing {
         let mut d = Drawing::default();
         match self {
-            Content::Fold => fold(&mut d),
             Content::Scene(i) => (scene(i).draw)(&mut d),
             Content::Finale { installed } => finale(&mut d, installed),
         }
@@ -777,102 +680,6 @@ pub struct Layer {
 pub struct Frame {
     pub layers: Vec<Layer>,
     pub plane: Option<Pose>,
-}
-
-/// Which part of the opening film plays at a moment.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Phase {
-    Prologue,
-    Scene(usize),
-    Finale,
-    Done,
-}
-
-pub fn phase(t: f32) -> Phase {
-    if t < PROLOGUE {
-        Phase::Prologue
-    } else if t < PROLOGUE + 7.0 * SCENE {
-        Phase::Scene(((t - PROLOGUE) / SCENE) as usize)
-    } else if t < TOTAL {
-        Phase::Finale
-    } else {
-        Phase::Done
-    }
-}
-
-fn scene_flight(i: usize) -> Flight {
-    let mut from = Pose::START;
-    let mut f = Flight::new(
-        PROLOGUE,
-        1900.0,
-        from,
-        (scene(0).guide.0, scene(0).guide.1, 1.0),
-        0.22,
-        None,
-    );
-    for k in 1..=i {
-        from = f.to;
-        let g = scene(k).guide;
-        let arc = if k % 2 == 1 { -0.22 } else { 0.22 };
-        f = Flight::new(
-            PROLOGUE + k as f32 * SCENE,
-            1500.0,
-            from,
-            (g.0, g.1, 1.0),
-            arc,
-            None,
-        );
-    }
-    f
-}
-
-fn erase(local: f32, length: f32) -> (f32, f32) {
-    let k = ((local - (length - ERASE)) / ERASE).clamp(0.0, 1.0);
-    (1.0 - k, -6.0 * k)
-}
-
-/// The film at `t` milliseconds.
-pub fn film_frame(t: f32) -> Frame {
-    match phase(t) {
-        Phase::Prologue => {
-            let (alpha, dy) = erase(t + 50.0, PROLOGUE);
-            Frame {
-                layers: vec![Layer {
-                    content: Content::Fold,
-                    plot: Plot {
-                        t,
-                        total: 2400.0,
-                        alpha,
-                        dy,
-                    },
-                    trail: None,
-                }],
-                plane: (t > PROLOGUE - 500.0).then_some(Pose::START),
-            }
-        }
-        Phase::Scene(i) => {
-            let start = PROLOGUE + i as f32 * SCENE;
-            let local = t - start;
-            let (alpha, dy) = erase(local, SCENE);
-            let f = scene_flight(i);
-            Frame {
-                layers: vec![Layer {
-                    content: Content::Scene(i),
-                    plot: Plot {
-                        t: local,
-                        total: 2300.0,
-                        alpha,
-                        dy,
-                    },
-                    trail: Some((f, f.progress(t))),
-                }],
-                plane: Some(f.pose(t)),
-            }
-        }
-        Phase::Finale | Phase::Done => {
-            finale_frame(t - (PROLOGUE + 7.0 * SCENE), scene_flight(6).to, false)
-        }
-    }
 }
 
 /// The finale, `local` milliseconds after it starts, from the plane's pose.
@@ -908,33 +715,6 @@ pub fn finale_frame(local: f32, from: Pose, installed: bool) -> Frame {
     Frame {
         layers,
         plane: Some(plane),
-    }
-}
-
-/// A finished scene with the plane at its guide (for stills and review).
-pub fn still(content: Content) -> Frame {
-    let plane = match content {
-        Content::Fold => None,
-        Content::Scene(i) => Some(Pose {
-            x: scene(i).guide.0,
-            y: scene(i).guide.1,
-            a: -18.0,
-            s: 1.0,
-        }),
-        Content::Finale { .. } => Some(Pose {
-            x: 470.0,
-            y: 262.0,
-            a: 0.0,
-            s: ZOOM,
-        }),
-    };
-    Frame {
-        layers: vec![Layer {
-            content,
-            plot: Plot::done(),
-            trail: None,
-        }],
-        plane,
     }
 }
 
@@ -1014,29 +794,5 @@ impl<Message> canvas::Program<Message> for Stage {
             return Vec::new();
         }
         vec![frame.into_geometry()]
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_film_runs_through_every_scene_and_ends() {
-        assert_eq!(phase(0.0), Phase::Prologue);
-        assert_eq!(phase(PROLOGUE + 0.5 * SCENE), Phase::Scene(0));
-        assert_eq!(phase(PROLOGUE + 6.5 * SCENE), Phase::Scene(6));
-        assert_eq!(phase(TOTAL - 1.0), Phase::Finale);
-        assert_eq!(phase(TOTAL), Phase::Done);
-        // The plane arrives at each scene's guide.
-        for i in 0..7 {
-            let p = film_frame(PROLOGUE + i as f32 * SCENE + 3000.0)
-                .plane
-                .unwrap();
-            assert!((p.x - scene(i).guide.0).abs() < 0.5 && (p.y - scene(i).guide.1).abs() < 0.5);
-            assert!((p.s - 1.0).abs() < 1e-3);
-        }
-        let end = film_frame(TOTAL - 10.0).plane.unwrap();
-        assert!((end.s - ZOOM).abs() < 1e-3 && end.a.abs() < 1e-3);
     }
 }

@@ -1,8 +1,9 @@
 # Sketch Installer
 
 The full-screen installer of [Sketch Linux](https://github.com/SketchLinux/sketch).
-It boots as the only program on the live image, plays a short film of how
-computing reached the agent era, and then walks through seven sheets drawn in
+It boots as the only program on the live image, plays a short film (a pen
+draws a paper plane, which flies past Plato's solids, F = ma, E = mc², ENIAC
+and attention), and then walks through seven sheets drawn in
 the Sketch drawing-sheet style: Operator, Disks, Kernel, Network, Backup,
 Review and Install. The install itself needs no network.
 
@@ -21,7 +22,7 @@ Nothing is written to any disk.
 | :--- | :--- |
 | `--erase-disks` | Really install. Only then are disks written. |
 | `--sample zen5\|intel\|old\|spark\|snapdragon` | Show a sample machine (dry run only); `--no-tpm`, `--no-wifi` change it. |
-| `--start film\|fold\|scene-1…7\|finale\|operator\|…\|review\|install` | Open at one screen; `install` starts the dry-run install with example values. |
+| `--start film\|film-page\|film-plato\|…\|film-sketch\|film-handoff\|operator\|…\|review\|install` | Open at one screen; `install` starts the dry-run install with example values. |
 | `--example` | Fill in the example values of the design review. |
 | `--stick-log-dir DIR` | A writable directory on the stick; the log is copied there when the install fails. |
 | `--terminal CMD…` | The terminal the rail opens (default `foot`). |

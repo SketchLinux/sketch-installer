@@ -22,7 +22,7 @@ use sketch_installer::model::Sheet;
 use sketch_installer::model::hardware::Rules;
 use sketch_installer::probe::{Live, Sample, SampleCpu, System};
 
-use ui::film::Content;
+use ui::opening::Key;
 use ui::{App, CRASH_FILE, Config, Start};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -62,9 +62,11 @@ struct Args {
     /// The sample machine has no Wi-Fi card.
     #[arg(long, requires = "sample")]
     no_wifi: bool,
-    /// Open at a given screen: film, fold, scene-1 … scene-7, finale, or a
-    /// sheet (operator, disks, kernel, network, backup, review); `install`
-    /// starts the dry-run install with the example values.
+    /// Open at a given screen: film, the film held at one moment
+    /// (film-page, film-lift, film-plato, film-newton, film-einstein,
+    /// film-eniac, film-transformer, film-sketch, film-handoff), or a sheet (operator,
+    /// disks, kernel, network, backup, review); `install` starts the dry-run
+    /// install with the example values.
     #[arg(long, default_value = "film")]
     start: String,
     /// Fill in the example values of the design review.
@@ -115,8 +117,6 @@ struct Args {
 fn start(s: &str) -> Result<Start, String> {
     Ok(match s {
         "film" => Start::Film,
-        "fold" => Start::Still(Content::Fold),
-        "finale" => Start::Still(Content::Finale { installed: false }),
         "operator" => Start::Sheet(Sheet::Operator),
         "disks" => Start::Sheet(Sheet::Disks),
         "kernel" => Start::Sheet(Sheet::Kernel),
@@ -124,12 +124,9 @@ fn start(s: &str) -> Result<Start, String> {
         "backup" => Start::Sheet(Sheet::Backup),
         "review" => Start::Sheet(Sheet::Review),
         "install" => Start::Install,
-        other => match other
-            .strip_prefix("scene-")
-            .and_then(|n| n.parse::<usize>().ok())
-        {
-            Some(n @ 1..=7) => Start::Still(Content::Scene(n - 1)),
-            _ => return Err(format!("unknown screen {other:?}")),
+        other => match other.strip_prefix("film-").and_then(Key::from_name) {
+            Some(k) => Start::Still(k),
+            None => return Err(format!("unknown screen {other:?}")),
         },
     })
 }
