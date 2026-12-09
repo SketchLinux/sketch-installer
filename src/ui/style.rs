@@ -165,6 +165,7 @@ pub fn input<'a, M: Clone + 'a>(
 ) -> iced::widget::TextInput<'a, M> {
     let c = *c;
     text_input(placeholder, value)
+        .id(super::focus::field_id())
         .on_input(on_input)
         .font(FIG)
         .size(16)

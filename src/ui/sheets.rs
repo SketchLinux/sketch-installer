@@ -2479,6 +2479,7 @@ fn vpn_field<'a>(
     let paper = c.paper;
     inner = inner.push(
         text_editor(&app.wg_editor)
+            .id(super::focus::field_id())
             .placeholder("[Interface]\nPrivateKey = …\nAddress = 10.66.0.2/32\n\n[Peer]\nPublicKey = …\nEndpoint = vpn.example.net:51820\nAllowedIPs = 0.0.0.0/0, ::/0")
             .on_action(Message::WgEdit)
             .font(FIG)
@@ -3846,7 +3847,7 @@ fn install(app: &App) -> El<'_> {
     let secs = r.ms(now) as u32 / 1000;
     let clock = format!("{:02}:{:02}", secs / 60, secs % 60);
     let installed = r.outcome.is_some();
-    let sc = film::scene(r.scene);
+    let sc = film::scene(film::era_at(r.ms(now)));
     let era: El<'_> = if installed {
         row![
             style::label("NOW", 13.0, LETTER_BOLD, c.ink),
