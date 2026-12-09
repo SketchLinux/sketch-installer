@@ -356,18 +356,6 @@ pub struct Plot {
     pub dy: f32,
 }
 
-impl Plot {
-    /// A drawing shown complete.
-    pub fn done() -> Self {
-        Self {
-            t: 1.0e9,
-            total: 1.0,
-            alpha: 1.0,
-            dy: 0.0,
-        }
-    }
-}
-
 pub fn line_style(pen: &Pen<'_>, line: Line) -> (Color, f32) {
     match line {
         Line::Ink => (pen.ink.ink, 1.6),

@@ -1,9 +1,11 @@
-//! The installer's screens: the film, the seven sheets, and the recovery
-//! sheet. The screens only show and collect; everything that acts on the
+//! The installer's screens: the opening film, the seven sheets, and the
+//! recovery sheet. The screens only show and collect; everything that acts on the
 //! machine goes through the backend, on threads, never in the UI loop.
 
 pub mod film;
+pub mod focus;
 pub mod frame;
+pub mod opening;
 pub mod plot;
 pub mod sheets;
 pub mod style;
@@ -37,7 +39,7 @@ use sketch_installer::model::{Choices, Sheet};
 use sketch_installer::probe::System;
 use sketch_installer::secret::Secret;
 
-use film::{Content, Flight, Frame, Pose};
+use film::Frame;
 use frame::{BOTTOM, PAD_X, PAD_Y, RAIL, ZONE};
 use style::Colors;
 
@@ -48,7 +50,8 @@ pub const CRASH_FILE: &str = "/tmp/sketch-installer/crash.txt";
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Start {
     Film,
-    Still(Content),
+    /// The opening film held at one moment.
+    Still(opening::Key),
     Sheet(Sheet),
     /// The dry-run install with the example values, started at once.
     Install,
@@ -231,11 +234,8 @@ pub struct Running {
     pub outcome: Option<Outcome>,
     pub show_log: bool,
     pub cancelling: bool,
-    // The film of the install: one era per group of steps.
-    pub scene: usize,
-    pub scene_t0: f32,
-    pub flight: Flight,
-    pub finale: Option<(f32, Pose)>,
+    /// When the install finished (ms since it started): the film ends then.
+    pub finale: Option<f32>,
 }
 
 impl Running {
@@ -245,21 +245,9 @@ impl Running {
 
     pub fn film(&self, now: Instant) -> Frame {
         let t = self.ms(now);
-        if let Some((t0, from)) = self.finale {
-            return film::finale_frame(t - t0, from, true);
-        }
-        Frame {
-            layers: vec![film::Layer {
-                content: Content::Scene(self.scene),
-                plot: plot::Plot {
-                    t: t - self.scene_t0,
-                    total: 1800.0,
-                    alpha: 1.0,
-                    dy: 0.0,
-                },
-                trail: Some((self.flight, self.flight.progress(t))),
-            }],
-            plane: Some(self.flight.pose(t)),
+        match self.finale {
+            Some(t0) => film::closing_frame(t - t0, t0),
+            None => film::loop_frame(t),
         }
     }
 
@@ -290,6 +278,8 @@ pub struct App {
     pub cfg: Config,
     pub c: Colors,
     pub screen: Screen,
+    /// The opening film, while it plays.
+    pub film: Option<Film>,
     pub now: Instant,
     pub film_start: Instant,
     pub choices: Choices,
@@ -318,10 +308,16 @@ pub struct App {
     auto_install: bool,
 }
 
+/// The opening film, played over the whole window before the first sheet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Film {
+    Playing,
+    /// Held at one moment, for review.
+    Still(opening::Key),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Screen {
-    Film,
-    Still(Content),
     Sheet(Sheet),
     Recovery(String),
 }
@@ -350,10 +346,14 @@ impl App {
     pub fn new(cfg: Config) -> (Self, Task<Message>) {
         let screen = match (&cfg.crash, cfg.start) {
             (Some(what), _) => Screen::Recovery(what.clone()),
-            (None, Start::Film) => Screen::Film,
-            (None, Start::Still(c)) => Screen::Still(c),
+            (None, Start::Film | Start::Still(_)) => Screen::Sheet(Sheet::Operator),
             (None, Start::Sheet(s)) => Screen::Sheet(s),
             (None, Start::Install) => Screen::Sheet(Sheet::Review),
+        };
+        let film = match (&cfg.crash, cfg.start) {
+            (None, Start::Film) => Some(Film::Playing),
+            (None, Start::Still(k)) => Some(Film::Still(k)),
+            _ => None,
         };
         let mut choices = Choices::default();
         let auto_install = cfg.start == Start::Install && cfg.backend.mode() != Mode::Real;
@@ -373,6 +373,7 @@ impl App {
         let app = Self {
             c: Colors::new(cfg.dark.unwrap_or(false)),
             screen,
+            film,
             now: Instant::now(),
             film_start: Instant::now(),
             choices,
@@ -466,9 +467,9 @@ impl App {
         if self.cfg.dark.is_none() {
             subs.push(Subscription::run(sketch_draw::appearance::dark_mode).map(Message::Dark));
         }
-        let animating = matches!(self.screen, Screen::Film)
+        let animating = self.film == Some(Film::Playing)
             || self.install.as_ref().is_some_and(|r| {
-                r.outcome.is_none() || r.finale.is_some_and(|(t0, _)| r.ms(self.now) - t0 < 6000.0)
+                r.outcome.is_none() || r.finale.is_some_and(|t0| r.ms(self.now) - t0 < 6000.0)
             });
         if animating {
             subs.push(iced::window::frames().map(Message::Frame));
@@ -515,7 +516,7 @@ impl App {
             Message::Frame(now) => {
                 self.now = now;
                 self.drain();
-                if self.screen == Screen::Film && self.film_ms() >= film::TOTAL {
+                if self.film == Some(Film::Playing) && self.film_ms() >= opening::TOTAL {
                     self.show_installer();
                 }
             }
@@ -525,16 +526,25 @@ impl App {
                 key: Key::Named(Named::Escape),
                 ..
             }) => {
-                if matches!(self.screen, Screen::Film | Screen::Still(_)) {
+                if self.film.is_some() {
                     self.show_installer();
                 }
                 self.power_menu = false;
+            }
+            Message::Key(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Tab),
+                modifiers,
+                ..
+            }) => {
+                if self.film.is_none() && matches!(self.screen, Screen::Sheet(_)) {
+                    return focus::tab(!modifiers.shift());
+                }
             }
             Message::Key(_) => {}
             Message::SkipFilm => self.show_installer(),
             Message::ReplayFilm => {
                 if self.install.is_none() {
-                    self.screen = Screen::Film;
+                    self.film = Some(Film::Playing);
                     self.film_start = Instant::now();
                     self.now = self.film_start;
                 }
@@ -770,6 +780,7 @@ impl App {
     }
 
     fn show_installer(&mut self) {
+        self.film = None;
         if self.install.is_some() {
             self.screen = Screen::Sheet(Sheet::Install);
         } else {
@@ -1034,7 +1045,6 @@ impl App {
             self.install_error = Some(Error::Bug(format!("the install could not start: {e}")));
             return;
         }
-        let g = film::scene(0).guide;
         let now = Instant::now();
         self.install = Some(Running {
             job,
@@ -1050,21 +1060,6 @@ impl App {
             outcome: None,
             show_log: true,
             cancelling: false,
-            scene: 0,
-            scene_t0: 0.0,
-            flight: Flight::new(
-                0.0,
-                1400.0,
-                Pose {
-                    x: 500.0,
-                    y: 262.0,
-                    a: 0.0,
-                    s: 1.0,
-                },
-                (g.0, g.1, 1.0),
-                0.22,
-                None,
-            ),
             finale: None,
         });
         self.now = now;
@@ -1084,16 +1079,6 @@ impl App {
                         }
                         r.current = Some(s);
                         r.frac = 0.0;
-                        let scene = s.index() * film::SCENES.len() / Step::ALL.len();
-                        if scene != r.scene {
-                            let t = r.ms(now);
-                            let from = r.flight.pose(t);
-                            let g = film::scene(scene).guide;
-                            let arc = if scene % 2 == 1 { -0.22 } else { 0.22 };
-                            r.flight = Flight::new(t, 1400.0, from, (g.0, g.1, 1.0), arc, None);
-                            r.scene = scene;
-                            r.scene_t0 = t;
-                        }
                     }
                     install::Event::Progress(_, f) => r.frac = f,
                     install::Event::Done(s) => {
@@ -1115,8 +1100,7 @@ impl App {
                 },
                 Ok(Progress::End(o)) => {
                     if o == Outcome::Installed {
-                        let t = r.ms(now);
-                        r.finale = Some((t, r.flight.pose(t)));
+                        r.finale = Some(r.ms(now));
                         r.outcome = Some(o);
                     } else {
                         // Cancelled or started over: back to the review, disks as the screen says.
@@ -1147,8 +1131,43 @@ impl App {
         }
     }
 
-    /// The whole screen: the sheet behind, the rail and the current view in front.
+    /// The whole screen: the opening film while it plays, else the sheets.
     fn layout(&self) -> Element<'_, Message> {
+        let Some(f) = self.film else {
+            return self.sheets();
+        };
+        let t = match f {
+            Film::Playing => self.film_ms(),
+            Film::Still(k) => k.ms(),
+        };
+        let canvas = canvas(opening::Film { t, ink: self.c.pen })
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if t >= opening::HAND {
+            // At the end the film is wiped away from over the first sheet.
+            return stack![self.sheets(), canvas].into();
+        }
+        // No sheet frame while the film plays: only the film and a way out.
+        let skip = container(style::btn(
+            &self.c,
+            "Skip film",
+            style::Kind::Plain,
+            Some(Message::SkipFilm),
+        ))
+        .align_right(Length::Fill)
+        .align_bottom(Length::Fill)
+        .padding(Padding::from([18, 22]));
+        let paper = self.c.paper;
+        container(stack![canvas, skip])
+            .style(move |_| container::Style {
+                background: Some(paper.into()),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    /// The sheet behind, the rail and the current view in front.
+    fn sheets(&self) -> Element<'_, Message> {
         let block = sheets::block(self);
         let back = canvas(frame::Sheet { c: self.c, block })
             .width(Length::Fill)
@@ -1217,9 +1236,44 @@ fn example(c: &mut Choices) {
     c.network.psk = Secret::new("atelier-wifi-2026");
 }
 
-/// A small button with an icon, for the rail and the ways out.
-pub fn icon_button<'a>(
+/// The measures of an icon button. The rail uses the compact one when the
+/// screen is too short for a column of full tiles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tile {
+    icon: f32,
+    label: f32,
+    gap: f32,
+    top: f32,
+    bottom: f32,
+}
+
+impl Tile {
+    pub const FULL: Tile = Tile {
+        icon: 30.0,
+        label: 13.0,
+        gap: 4.0,
+        top: 10.0,
+        bottom: 7.0,
+    };
+    pub const COMPACT: Tile = Tile {
+        icon: 22.0,
+        label: 11.0,
+        gap: 2.0,
+        top: 6.0,
+        bottom: 4.0,
+    };
+
+    /// The height of the tile: the label's line is 1.3 times its size,
+    /// rounded up so that the sum never comes out short.
+    pub fn height(&self) -> f32 {
+        (self.top + self.icon + self.gap + self.label * 1.3 + self.bottom).ceil() + 1.0
+    }
+}
+
+/// A tile of the rail: an icon over a label, with the measures of `tile`.
+pub fn tile_button<'a>(
     c: &Colors,
+    tile: Tile,
     icon: &'static str,
     label: &str,
     on: bool,
@@ -1240,17 +1294,20 @@ pub fn icon_button<'a>(
             color,
             c: col
         })
-        .width(30)
-        .height(30),
-        text(label.to_string()).size(13).font(LETTER).color(color),
+        .width(tile.icon)
+        .height(tile.icon),
+        text(label.to_string())
+            .size(tile.label)
+            .font(LETTER)
+            .color(color),
     ]
-    .spacing(4)
+    .spacing(tile.gap)
     .align_x(iced::Alignment::Center);
     button(container(body).center_x(Length::Fill))
         .width(Length::Fill)
         .padding(Padding {
-            top: 10.0,
-            bottom: 7.0,
+            top: tile.top,
+            bottom: tile.bottom,
             left: 4.0,
             right: 4.0,
         })

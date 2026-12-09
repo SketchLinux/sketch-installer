@@ -12,6 +12,9 @@
   util-linux,
   gptfdisk,
   rclone,
+  callPackage,
+  # The web view for the sign-in pages of cloud providers.
+  sketch-signin ? callPackage ./signin/package.nix { },
   # The distribution flake the root helper builds the new system with; the
   # live image registers it as `sketch`.
   sketchFlake ? "sketch",
@@ -83,6 +86,7 @@ rustPlatform.buildRustPackage {
           util-linux
           gptfdisk
           rclone
+          sketch-signin
         ]
       }"
 

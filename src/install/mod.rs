@@ -1,5 +1,5 @@
 //! The install: first the proofs, which write nothing to the chosen disks
-//! (re-read the disks, build the whole system offline, check the disk plan
+//! (re-read the disks, build the whole system, check the disk plan
 //! and the passphrase), then the point of no return, then the steps that
 //! write the disks. Each step is checked before the next one starts, and
 //! each can be run again after a failure.
@@ -226,7 +226,7 @@ impl Step {
             }
             Step::HashPasswords => "yescrypt · the passwords never reach a file".into(),
             Step::BuildSystem => {
-                "as root, offline, from this stick · the hardware report, the system and the disk scripts".into()
+                "as root, from this stick · the hardware report, the system and the disk scripts; parts the stick lacks are downloaded".into()
             }
             Step::CheckPlan => format!("disko dry run · only the {n} chosen disk{s}"),
             Step::CheckKey => {

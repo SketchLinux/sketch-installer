@@ -267,7 +267,7 @@ impl Exec<'_> {
                 if model.nonfree {
                     " (proprietary drivers may be downloaded)"
                 } else {
-                    ", offline"
+                    ""
                 }
             ),
         );

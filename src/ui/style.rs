@@ -2,8 +2,8 @@
 //! Barlow Condensed, figures in B612 Mono, the accent for what is chosen.
 
 use iced::widget::{
-    Column, Space, button, checkbox, column, container, pick_list, rich_text, row, span, text,
-    text_input,
+    Column, Space, button, checkbox, column, container, pick_list, rich_text, row, scrollable,
+    span, text, text_input,
 };
 use iced::{Background, Border, Color, Element, Font, Length, Padding, Shadow};
 use sketch_draw::pen::{FIG, Ink, LETTER, LETTER_BOLD, PLOTTER, VELLUM};
@@ -64,6 +64,50 @@ impl Colors {
 
 pub const LINE: f32 = 1.5;
 
+/// A vertical scrollable in the look of the sheet: a thin ruled track with an
+/// ink scroller that takes the accent while it is held, in place of the
+/// grey bar of the default theme. The bar shows only when the content is
+/// taller than the space.
+pub fn scroll<'a, M: 'a>(
+    c: &Colors,
+    content: impl Into<Element<'a, M>>,
+) -> scrollable::Scrollable<'a, M> {
+    let c = *c;
+    scrollable(content)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(3)
+                .scroller_width(3)
+                .spacing(8),
+        ))
+        .style(move |theme, status| {
+            let held = match status {
+                scrollable::Status::Hovered {
+                    is_vertical_scrollbar_hovered,
+                    ..
+                } => is_vertical_scrollbar_hovered,
+                scrollable::Status::Dragged {
+                    is_vertical_scrollbar_dragged,
+                    ..
+                } => is_vertical_scrollbar_dragged,
+                scrollable::Status::Active { .. } => false,
+            };
+            let rail = scrollable::Rail {
+                background: Some(Colors::tint(c.ink, 0.12).into()),
+                border: border(Color::TRANSPARENT, 0.0),
+                scroller: scrollable::Scroller {
+                    background: (if held { c.hi } else { c.ink2 }).into(),
+                    border: border(Color::TRANSPARENT, 0.0),
+                },
+            };
+            scrollable::Style {
+                vertical_rail: rail,
+                horizontal_rail: rail,
+                ..scrollable::default(theme, status)
+            }
+        })
+}
+
 fn border(color: Color, width: f32) -> Border {
     Border {
         color,
@@ -121,6 +165,7 @@ pub fn input<'a, M: Clone + 'a>(
 ) -> iced::widget::TextInput<'a, M> {
     let c = *c;
     text_input(placeholder, value)
+        .id(super::focus::field_id())
         .on_input(on_input)
         .font(FIG)
         .size(16)

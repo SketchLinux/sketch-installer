@@ -18,6 +18,7 @@
       packages = forAllSystems (pkgs: rec {
         sketch-installer = pkgs.callPackage ./package.nix { };
         default = sketch-installer;
+        sketch-signin = pkgs.callPackage ./signin/package.nix { };
       });
 
       apps = forAllSystems (pkgs: {
