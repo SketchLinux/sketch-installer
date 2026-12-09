@@ -15,7 +15,7 @@ iced = { version = "0.14", features = ["canvas", "tokio", "advanced"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.9"
-sketch-draw = { git = "https://github.com/SketchLinux/sketch-control-panel", rev = "2ec50d43596af2f771676cb68f20a6a88248d38f" }
+sketch-draw = { git = "https://github.com/SketchLinux/sketch-control-panel", rev = "2c4a7f60e08b5c0902d8d5b8c2a35ef5694a23b7" }
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync"] }
 zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
