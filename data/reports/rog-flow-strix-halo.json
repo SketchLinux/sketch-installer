@@ -1,0 +1,125 @@
+{
+  "version": 1,
+  "system": "x86_64-linux",
+  "hardware": {
+    "cpu": [
+      {
+        "vendor_name": "AuthenticAMD"
+      }
+    ],
+    "graphics_card": [
+      {
+        "index": 40,
+        "bus_type": {
+          "hex": "0004",
+          "value": 4,
+          "name": "PCI"
+        },
+        "base_class": {
+          "hex": "0003",
+          "value": 3
+        },
+        "sub_class": {
+          "hex": "0000",
+          "value": 0
+        },
+        "vendor": {
+          "hex": "1002",
+          "value": 4098
+        },
+        "device": {
+          "hex": "1586",
+          "value": 5510,
+          "name": "Strix Halo"
+        },
+        "sysfs_bus_id": "0000:c4:00.0",
+        "sysfs_id": "/devices/pci0000:00/0000:c4:00.0",
+        "driver_modules": [
+          "amdgpu"
+        ]
+      }
+    ],
+    "pci": [
+      {
+        "index": 40,
+        "bus_type": {
+          "hex": "0004",
+          "value": 4,
+          "name": "PCI"
+        },
+        "base_class": {
+          "hex": "0003",
+          "value": 3
+        },
+        "sub_class": {
+          "hex": "0000",
+          "value": 0
+        },
+        "vendor": {
+          "hex": "1002",
+          "value": 4098
+        },
+        "device": {
+          "hex": "1586",
+          "value": 5510,
+          "name": "Strix Halo"
+        },
+        "sysfs_bus_id": "0000:c4:00.0",
+        "sysfs_id": "/devices/pci0000:00/0000:c4:00.0",
+        "driver_modules": [
+          "amdgpu"
+        ]
+      },
+      {
+        "index": 41,
+        "bus_type": {
+          "hex": "0004",
+          "value": 4,
+          "name": "PCI"
+        },
+        "base_class": {
+          "hex": "0011",
+          "value": 17
+        },
+        "sub_class": {
+          "hex": "0080",
+          "value": 128
+        },
+        "vendor": {
+          "hex": "1022",
+          "value": 4130
+        },
+        "device": {
+          "hex": "17f0",
+          "value": 6128,
+          "name": "NPU"
+        },
+        "sysfs_bus_id": "0000:c5:00.1",
+        "sysfs_id": "/devices/pci0000:00/0000:c5:00.1",
+        "driver_modules": [
+          "amdxdna"
+        ]
+      }
+    ]
+  },
+  "smbios": {
+    "system": {
+      "manufacturer": "ASUSTeK COMPUTER INC.",
+      "product": "ROG Flow Z13 GZ302EA",
+      "version": ""
+    },
+    "board": {
+      "manufacturer": "ASUSTeK COMPUTER INC.",
+      "product": "GZ302EA",
+      "version": ""
+    },
+    "chassis": [
+      {
+        "chassis_type": {
+          "hex": "0020",
+          "value": 32
+        }
+      }
+    ]
+  }
+}

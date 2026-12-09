@@ -1,0 +1,265 @@
+# Rules for graphics devices: PCI display controllers (base class 03) and
+# devicetree GPUs. The format is in README.md in this directory.
+
+# --- NVIDIA ---
+
+# No nvidia_package: the module of the platform (for example nixos-dgx-spark)
+# chooses the driver version; without one, the default of nixpkgs applies.
+[[rule]]
+id = "nvidia-gb10"
+free = false
+required = true
+priority = 100
+sets = "NVIDIA open kernel modules and driver"
+package = "NVIDIA driver (open kernel modules, NVIDIA user-space libraries), in the version of the DGX Spark module or of nixpkgs"
+match = { vendor = "10de", devices = ["2e12"] }
+[rule.settings]
+services.xserver.videoDrivers = ["nvidia"]
+hardware.nvidia.open = true
+hardware.nvidia.modesetting.enable = true
+hardware.graphics.enable = true
+
+[[rule]]
+id = "nvidia-open"
+free = false
+priority = 80
+sets = "NVIDIA open kernel modules and driver"
+package = "NVIDIA driver, production branch (open kernel modules, NVIDIA user-space libraries)"
+nvidia_package = "production"
+match = { vendor = "10de", class = ["03"], device_min = "1e00" }
+[rule.settings]
+services.xserver.videoDrivers = ["nvidia"]
+hardware.nvidia.open = true
+hardware.nvidia.modesetting.enable = true
+hardware.graphics.enable = true
+
+# Maxwell, Pascal, Volta.
+[[rule]]
+id = "nvidia-580"
+free = false
+priority = 80
+sets = "NVIDIA driver, 580 legacy branch"
+package = "NVIDIA driver, 580 legacy branch (proprietary kernel modules and user-space libraries)"
+nvidia_package = "legacy_580"
+match = { vendor = "10de", class = ["03"], device_min = "1340", device_max = "1dff" }
+[rule.settings]
+services.xserver.videoDrivers = ["nvidia"]
+hardware.nvidia.open = false
+hardware.nvidia.modesetting.enable = true
+hardware.graphics.enable = true
+
+# Kepler: three rules, because the device ids of Fermi lie between them.
+[[rule]]
+id = "nvidia-470"
+free = false
+priority = 80
+sets = "NVIDIA driver, 470 legacy branch"
+package = "NVIDIA driver, 470 legacy branch (proprietary kernel modules and user-space libraries)"
+nvidia_package = "legacy_470"
+match = { vendor = "10de", class = ["03"], device_min = "0fc0", device_max = "103f" }
+[rule.settings]
+services.xserver.videoDrivers = ["nvidia"]
+hardware.nvidia.open = false
+hardware.nvidia.modesetting.enable = true
+hardware.graphics.enable = true
+
+[[rule]]
+id = "nvidia-470-gk104"
+free = false
+priority = 80
+sets = "NVIDIA driver, 470 legacy branch"
+package = "NVIDIA driver, 470 legacy branch (proprietary kernel modules and user-space libraries)"
+nvidia_package = "legacy_470"
+match = { vendor = "10de", class = ["03"], device_min = "1180", device_max = "11ff" }
+[rule.settings]
+services.xserver.videoDrivers = ["nvidia"]
+hardware.nvidia.open = false
+hardware.nvidia.modesetting.enable = true
+hardware.graphics.enable = true
+
+[[rule]]
+id = "nvidia-470-gk208"
+free = false
+priority = 80
+sets = "NVIDIA driver, 470 legacy branch"
+package = "NVIDIA driver, 470 legacy branch (proprietary kernel modules and user-space libraries)"
+nvidia_package = "legacy_470"
+match = { vendor = "10de", class = ["03"], device_min = "1280", device_max = "12ff" }
+[rule.settings]
+services.xserver.videoDrivers = ["nvidia"]
+hardware.nvidia.open = false
+hardware.nvidia.modesetting.enable = true
+hardware.graphics.enable = true
+
+[[rule]]
+id = "nouveau"
+priority = 10
+sets = "nouveau and Mesa"
+match = { vendor = "10de", class = ["03"] }
+[rule.settings]
+hardware.graphics.enable = true
+
+# --- AMD ---
+
+[[rule]]
+id = "amdgpu-apu"
+priority = 60
+sets = "amdgpu and Mesa (integrated GPU)"
+integrated = true
+match = { vendor = "1002", class = ["03"], devices = [
+  "1114", # Krackan
+  "13c0", # Granite Ridge
+  "1435", # Sephiroth
+  "1506", # Mendocino
+  "150e", # Strix Point
+  "1586", # Strix Halo
+  "15bf", # Phoenix1
+  "15c8", # Phoenix2
+  "15d8", # Picasso
+  "15dd", # Raven Ridge
+  "15e7", # Barcelo
+  "1636", # Renoir
+  "1638", # Cezanne
+  "163f", # Van Gogh
+  "164c", # Lucienne
+  "164e", # Raphael
+  "1681", # Rembrandt
+  "1900", # Hawk Point 1
+  "1901", # Hawk Point 2
+] }
+[rule.settings]
+hardware.amdgpu.initrd.enable = true
+hardware.graphics.enable = true
+
+[[rule]]
+id = "amdgpu"
+priority = 50
+sets = "amdgpu and Mesa"
+match = { vendor = "1002", class = ["03"] }
+[rule.settings]
+hardware.amdgpu.initrd.enable = true
+hardware.graphics.enable = true
+
+# --- Intel ---
+
+[[rule]]
+id = "intel-media-driver"
+priority = 50
+sets = "i915 or xe, Mesa, intel-media-driver"
+integrated = true
+graphics_packages = ["intel-media-driver"]
+match = { vendor = "8086", class = ["03"] }
+[rule.settings]
+hardware.graphics.enable = true
+
+# intel-vaapi-driver for the GPUs before Broadwell, and for Bay Trail and
+# Braswell, one rule per range of device ids.
+[[rule]]
+id = "intel-vaapi-ironlake"
+priority = 60
+sets = "i915, Mesa, intel-vaapi-driver"
+integrated = true
+graphics_packages = ["intel-vaapi-driver"]
+match = { vendor = "8086", class = ["03"], device_min = "0040", device_max = "006f" }
+[rule.settings]
+hardware.graphics.enable = true
+
+[[rule]]
+id = "intel-vaapi-sandy-ivy-bridge"
+priority = 60
+sets = "i915, Mesa, intel-vaapi-driver"
+integrated = true
+graphics_packages = ["intel-vaapi-driver"]
+match = { vendor = "8086", class = ["03"], device_min = "0100", device_max = "016f" }
+[rule.settings]
+hardware.graphics.enable = true
+
+[[rule]]
+id = "intel-vaapi-haswell"
+priority = 60
+sets = "i915, Mesa, intel-vaapi-driver"
+integrated = true
+graphics_packages = ["intel-vaapi-driver"]
+match = { vendor = "8086", class = ["03"], device_min = "0400", device_max = "042f" }
+[rule.settings]
+hardware.graphics.enable = true
+
+[[rule]]
+id = "intel-vaapi-haswell-ult"
+priority = 60
+sets = "i915, Mesa, intel-vaapi-driver"
+integrated = true
+graphics_packages = ["intel-vaapi-driver"]
+match = { vendor = "8086", class = ["03"], device_min = "0a00", device_max = "0a2f" }
+[rule.settings]
+hardware.graphics.enable = true
+
+[[rule]]
+id = "intel-vaapi-haswell-sdv"
+priority = 60
+sets = "i915, Mesa, intel-vaapi-driver"
+integrated = true
+graphics_packages = ["intel-vaapi-driver"]
+match = { vendor = "8086", class = ["03"], device_min = "0c00", device_max = "0c2f" }
+[rule.settings]
+hardware.graphics.enable = true
+
+[[rule]]
+id = "intel-vaapi-crystal-well"
+priority = 60
+sets = "i915, Mesa, intel-vaapi-driver"
+integrated = true
+graphics_packages = ["intel-vaapi-driver"]
+match = { vendor = "8086", class = ["03"], device_min = "0d00", device_max = "0d2f" }
+[rule.settings]
+hardware.graphics.enable = true
+
+[[rule]]
+id = "intel-vaapi-bay-trail"
+priority = 60
+sets = "i915, Mesa, intel-vaapi-driver"
+integrated = true
+graphics_packages = ["intel-vaapi-driver"]
+match = { vendor = "8086", class = ["03"], device_min = "0f30", device_max = "0f33" }
+[rule.settings]
+hardware.graphics.enable = true
+
+[[rule]]
+id = "intel-vaapi-braswell"
+priority = 60
+sets = "i915, Mesa, intel-vaapi-driver"
+integrated = true
+graphics_packages = ["intel-vaapi-driver"]
+match = { vendor = "8086", class = ["03"], device_min = "22b0", device_max = "22b3" }
+[rule.settings]
+hardware.graphics.enable = true
+
+[[rule]]
+id = "intel-arc-alchemist"
+priority = 60
+sets = "i915 or xe, Mesa, intel-media-driver (discrete GPU)"
+graphics_packages = ["intel-media-driver"]
+match = { vendor = "8086", class = ["03"], device_min = "5690", device_max = "56ff" }
+[rule.settings]
+hardware.graphics.enable = true
+
+[[rule]]
+id = "intel-arc-battlemage"
+priority = 60
+sets = "xe, Mesa, intel-media-driver (discrete GPU)"
+graphics_packages = ["intel-media-driver"]
+match = { vendor = "8086", class = ["03"], device_min = "e202", device_max = "e2ff" }
+[rule.settings]
+hardware.graphics.enable = true
+
+# --- Qualcomm ---
+
+[[rule]]
+id = "freedreno"
+priority = 50
+sets = "msm and Mesa freedreno"
+integrated = true
+match = { compatible = ["qcom,adreno*"] }
+[rule.settings]
+boot.initrd.kernelModules = ["msm"]
+hardware.graphics.enable = true

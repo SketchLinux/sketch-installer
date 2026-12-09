@@ -1,0 +1,46 @@
+# Rules for the machine as a whole: the SMBIOS model, the chassis, and the
+# PCI devices present. Every matching rule applies. Platform rules are free.
+# The format is in README.md in this directory.
+
+# --- Models with a module in nixos-hardware ---
+
+[[rule]]
+id = "framework-desktop-ai-max-300"
+sets = "the nixos-hardware module for this model"
+nixos_hardware = "framework-desktop-amd-ai-max-300-series"
+match = { vendor = "Framework", product = "Desktop (AMD Ryzen AI Max 300 Series)" }
+
+[[rule]]
+id = "framework-13-ai-300"
+sets = "the nixos-hardware module for this model"
+nixos_hardware = "framework-amd-ai-300-series"
+match = { vendor = "Framework", product = "Laptop 13 (AMD Ryzen AI 300 Series)" }
+
+# --- Vendors ---
+
+[[rule]]
+id = "asus-rog"
+sets = "asusd and supergfxd: fan curves, charge limit and GPU modes (asusctl)"
+match = { vendor = "ASUSTeK*", product = "ROG *" }
+[rule.settings]
+services.asusd.enable = true
+services.supergfxd.enable = true
+
+# --- Chassis ---
+
+[[rule]]
+id = "tablet"
+sets = "rotation and light sensors (iio-sensor-proxy)"
+match = { chassis = ["tablet", "convertible", "detachable"] }
+[rule.settings]
+hardware.sensor.iio.enable = true
+
+# --- Quirks ---
+
+[[rule]]
+id = "strix-halo-display"
+sets = "amdgpu display flicker workaround (kernel parameter)"
+reason = "The internal display of Strix Halo laptops and tablets flickers with PSR-SU and Panel Replay; amdgpu.dcdebugmask=0x600 turns both off."
+match = { pci = ["1002:1586"], chassis = ["laptop", "notebook", "sub notebook", "tablet", "convertible", "detachable"] }
+[rule.settings]
+boot.kernelParams = ["amdgpu.dcdebugmask=0x600"]

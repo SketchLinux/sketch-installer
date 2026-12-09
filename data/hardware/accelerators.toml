@@ -1,0 +1,45 @@
+# Rules for NPUs: PCI base classes 11 and 12, and devicetree NPUs. The
+# format is in README.md in this directory.
+
+[[rule]]
+id = "amd-xdna"
+priority = 50
+sets = "amdxdna (firmware from linux-firmware)"
+match = { vendor = "1022", devices = [
+  "1502", # Phoenix, Hawk Point
+  "17f0", # Strix Point, Krackan, Strix Halo
+] }
+[rule.settings]
+boot.kernelModules = ["amdxdna"]
+
+[[rule]]
+id = "intel-npu"
+priority = 50
+sets = "intel_vpu, NPU firmware, Level Zero driver"
+match = { vendor = "8086", devices = [
+  "7d1d", # Meteor Lake
+  "ad1d", # Arrow Lake
+  "643e", # Lunar Lake
+  "b03e", # Panther Lake
+] }
+[rule.settings]
+boot.kernelModules = ["intel_vpu"]
+hardware.cpu.intel.npu.enable = true
+
+[[rule]]
+id = "qcom-fastrpc"
+priority = 50
+sets = "fastrpc kernel driver"
+match = { compatible = ["qcom,fastrpc"] }
+[rule.settings]
+boot.kernelModules = ["fastrpc"]
+
+[[rule]]
+id = "qcom-ai-runtime"
+free = false
+priority = 60
+sets = "fastrpc kernel driver (runtime not packaged yet)"
+package = "Nothing more than the free rule: nixpkgs does not package the proprietary Qualcomm AI Engine runtime yet, so only the fastrpc kernel driver is loaded"
+match = { compatible = ["qcom,fastrpc"] }
+[rule.settings]
+boot.kernelModules = ["fastrpc"]

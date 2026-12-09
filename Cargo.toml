@@ -1,0 +1,37 @@
+[package]
+name = "sketch-installer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0 OR MIT"
+authors = ["Sketch Linux contributors"]
+repository = "https://github.com/SketchLinux/sketch-installer"
+description = "Full-screen installer of Sketch Linux"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+getrandom = "0.3"
+iced = { version = "0.14", features = ["canvas", "tokio", "advanced"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.9"
+sketch-draw = { git = "https://github.com/SketchLinux/sketch-control-panel", rev = "2c4a7f60e08b5c0902d8d5b8c2a35ef5694a23b7" }
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync"] }
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
+zeroize = "1.9"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+dbg_macro = "warn"
+
+[profile.release]
+panic = "unwind"

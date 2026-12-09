@@ -1,0 +1,155 @@
+{
+  "version": 1,
+  "system": "x86_64-linux",
+  "hardware": {
+    "cpu": [
+      {
+        "vendor_name": "AuthenticAMD"
+      }
+    ],
+    "graphics_card": [
+      {
+        "index": 10,
+        "bus_type": {
+          "hex": "0004",
+          "value": 4,
+          "name": "PCI"
+        },
+        "base_class": {
+          "hex": "0003",
+          "value": 3
+        },
+        "sub_class": {
+          "hex": "0000",
+          "value": 0
+        },
+        "vendor": {
+          "hex": "1002",
+          "value": 4098
+        },
+        "device": {
+          "hex": "744c",
+          "value": 29772,
+          "name": "Navi 31"
+        },
+        "sysfs_bus_id": "0000:0c:00.0",
+        "sysfs_id": "/devices/pci0000:00/0000:0c:00.0",
+        "driver_modules": [
+          "amdgpu"
+        ]
+      },
+      {
+        "index": 11,
+        "bus_type": {
+          "hex": "0004",
+          "value": 4,
+          "name": "PCI"
+        },
+        "base_class": {
+          "hex": "0003",
+          "value": 3
+        },
+        "sub_class": {
+          "hex": "0000",
+          "value": 0
+        },
+        "vendor": {
+          "hex": "10de",
+          "value": 4318
+        },
+        "device": {
+          "hex": "2786",
+          "value": 10118,
+          "name": "AD104"
+        },
+        "sysfs_bus_id": "0000:01:00.0",
+        "sysfs_id": "/devices/pci0000:00/0000:01:00.0",
+        "driver_modules": [
+          "nouveau"
+        ]
+      }
+    ],
+    "pci": [
+      {
+        "index": 10,
+        "bus_type": {
+          "hex": "0004",
+          "value": 4,
+          "name": "PCI"
+        },
+        "base_class": {
+          "hex": "0003",
+          "value": 3
+        },
+        "sub_class": {
+          "hex": "0000",
+          "value": 0
+        },
+        "vendor": {
+          "hex": "1002",
+          "value": 4098
+        },
+        "device": {
+          "hex": "744c",
+          "value": 29772,
+          "name": "Navi 31"
+        },
+        "sysfs_bus_id": "0000:0c:00.0",
+        "sysfs_id": "/devices/pci0000:00/0000:0c:00.0",
+        "driver_modules": [
+          "amdgpu"
+        ]
+      },
+      {
+        "index": 11,
+        "bus_type": {
+          "hex": "0004",
+          "value": 4,
+          "name": "PCI"
+        },
+        "base_class": {
+          "hex": "0003",
+          "value": 3
+        },
+        "sub_class": {
+          "hex": "0000",
+          "value": 0
+        },
+        "vendor": {
+          "hex": "10de",
+          "value": 4318
+        },
+        "device": {
+          "hex": "2786",
+          "value": 10118,
+          "name": "AD104"
+        },
+        "sysfs_bus_id": "0000:01:00.0",
+        "sysfs_id": "/devices/pci0000:00/0000:01:00.0",
+        "driver_modules": [
+          "nouveau"
+        ]
+      }
+    ]
+  },
+  "smbios": {
+    "system": {
+      "manufacturer": "Example Corp",
+      "product": "Example Desktop",
+      "version": ""
+    },
+    "board": {
+      "manufacturer": "Example Corp",
+      "product": "Example Board",
+      "version": ""
+    },
+    "chassis": [
+      {
+        "chassis_type": {
+          "hex": "0003",
+          "value": 3
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,185 @@
+{
+  "version": 1,
+  "system": "x86_64-linux",
+  "hardware": {
+    "cpu": [
+      {
+        "vendor_name": "GenuineIntel"
+      }
+    ],
+    "graphics_card": [
+      {
+        "index": 20,
+        "bus_type": {
+          "hex": "0004",
+          "value": 4,
+          "name": "PCI"
+        },
+        "base_class": {
+          "hex": "0003",
+          "value": 3
+        },
+        "sub_class": {
+          "hex": "0000",
+          "value": 0
+        },
+        "vendor": {
+          "hex": "8086",
+          "value": 32902
+        },
+        "device": {
+          "hex": "7d55",
+          "value": 32085,
+          "name": "Meteor Lake-P"
+        },
+        "sysfs_bus_id": "0000:00:02.0",
+        "sysfs_id": "/devices/pci0000:00/0000:00:02.0",
+        "driver_modules": [
+          "i915"
+        ]
+      },
+      {
+        "index": 21,
+        "bus_type": {
+          "hex": "0004",
+          "value": 4,
+          "name": "PCI"
+        },
+        "base_class": {
+          "hex": "0003",
+          "value": 3
+        },
+        "sub_class": {
+          "hex": "0002",
+          "value": 2
+        },
+        "vendor": {
+          "hex": "10de",
+          "value": 4318
+        },
+        "device": {
+          "hex": "28e0",
+          "value": 10464,
+          "name": "AD107M"
+        },
+        "sysfs_bus_id": "0000:01:00.0",
+        "sysfs_id": "/devices/pci0000:00/0000:01:00.0",
+        "driver_modules": [
+          "nouveau"
+        ]
+      }
+    ],
+    "pci": [
+      {
+        "index": 20,
+        "bus_type": {
+          "hex": "0004",
+          "value": 4,
+          "name": "PCI"
+        },
+        "base_class": {
+          "hex": "0003",
+          "value": 3
+        },
+        "sub_class": {
+          "hex": "0000",
+          "value": 0
+        },
+        "vendor": {
+          "hex": "8086",
+          "value": 32902
+        },
+        "device": {
+          "hex": "7d55",
+          "value": 32085,
+          "name": "Meteor Lake-P"
+        },
+        "sysfs_bus_id": "0000:00:02.0",
+        "sysfs_id": "/devices/pci0000:00/0000:00:02.0",
+        "driver_modules": [
+          "i915"
+        ]
+      },
+      {
+        "index": 21,
+        "bus_type": {
+          "hex": "0004",
+          "value": 4,
+          "name": "PCI"
+        },
+        "base_class": {
+          "hex": "0003",
+          "value": 3
+        },
+        "sub_class": {
+          "hex": "0002",
+          "value": 2
+        },
+        "vendor": {
+          "hex": "10de",
+          "value": 4318
+        },
+        "device": {
+          "hex": "28e0",
+          "value": 10464,
+          "name": "AD107M"
+        },
+        "sysfs_bus_id": "0000:01:00.0",
+        "sysfs_id": "/devices/pci0000:00/0000:01:00.0",
+        "driver_modules": [
+          "nouveau"
+        ]
+      },
+      {
+        "index": 22,
+        "bus_type": {
+          "hex": "0004",
+          "value": 4,
+          "name": "PCI"
+        },
+        "base_class": {
+          "hex": "0012",
+          "value": 18
+        },
+        "sub_class": {
+          "hex": "0000",
+          "value": 0
+        },
+        "vendor": {
+          "hex": "8086",
+          "value": 32902
+        },
+        "device": {
+          "hex": "7d1d",
+          "value": 32029,
+          "name": "NPU"
+        },
+        "sysfs_bus_id": "0000:00:0b.0",
+        "sysfs_id": "/devices/pci0000:00/0000:00:0b.0",
+        "driver_modules": [
+          "intel_vpu"
+        ]
+      }
+    ]
+  },
+  "smbios": {
+    "system": {
+      "manufacturer": "Example Corp",
+      "product": "Example Laptop 14",
+      "version": ""
+    },
+    "board": {
+      "manufacturer": "Example Corp",
+      "product": "Example Board",
+      "version": ""
+    },
+    "chassis": [
+      {
+        "chassis_type": {
+          "hex": "000a",
+          "value": 10
+        }
+      }
+    ]
+  }
+}
