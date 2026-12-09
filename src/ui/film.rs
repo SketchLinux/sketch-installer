@@ -1,7 +1,9 @@
-//! The film of the install sheet: a paper plane flies ahead through seven
-//! eras of computing, one per group of install steps, each drawn as the
-//! plane arrives. At the end the view zooms onto the plane and "INSTALLED"
-//! is written on its wings. (The opening film is in `opening.rs`.)
+//! The film of the install sheet: a paper plane flies through seven eras of
+//! computing, each drawn as the plane arrives, at a steady pace and round
+//! again for as long as the install runs (it does not follow the steps: a
+//! long step would hold one era for minutes). When the install is done the
+//! view zooms onto the plane and "SKETCH LINUX" is written on its wings.
+//! (The opening film is in `opening.rs`.)
 
 use iced::mouse;
 use iced::widget::canvas::{self, Geometry};
@@ -496,50 +498,27 @@ fn agents(d: &mut Drawing) {
     });
 }
 
-fn finale(d: &mut Drawing, installed: bool) {
-    if installed {
-        d.t(
-            452.0,
-            262.0,
-            "INSTALLED",
-            Letter::Big {
-                size: 92.0,
-                hi: false,
-            },
-            Align::Center,
-        );
-        d.t(
-            452.0,
-            318.0,
-            "S K E T C H   L I N U X",
-            Letter::Big {
-                size: 30.0,
-                hi: true,
-            },
-            Align::Center,
-        );
-    } else {
-        d.t(
-            452.0,
-            262.0,
-            "SKETCH",
-            Letter::Big {
-                size: 104.0,
-                hi: false,
-            },
-            Align::Center,
-        );
-        d.t(
-            452.0,
-            318.0,
-            "L  I  N  U  X",
-            Letter::Big {
-                size: 38.0,
-                hi: true,
-            },
-            Align::Center,
-        );
-    }
+fn finale(d: &mut Drawing) {
+    d.t(
+        452.0,
+        262.0,
+        "SKETCH",
+        Letter::Big {
+            size: 104.0,
+            hi: false,
+        },
+        Align::Center,
+    );
+    d.t(
+        452.0,
+        318.0,
+        "L  I  N  U  X",
+        Letter::Big {
+            size: 38.0,
+            hi: true,
+        },
+        Align::Center,
+    );
 }
 
 /// Seen from above, nose to the right: two wings meeting on the keel, with
@@ -654,7 +633,7 @@ impl Flight {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Content {
     Scene(usize),
-    Finale { installed: bool },
+    Finale,
 }
 
 impl Content {
@@ -662,7 +641,7 @@ impl Content {
         let mut d = Drawing::default();
         match self {
             Content::Scene(i) => (scene(i).draw)(&mut d),
-            Content::Finale { installed } => finale(&mut d, installed),
+            Content::Finale => finale(&mut d),
         }
         d
     }
@@ -682,8 +661,141 @@ pub struct Frame {
     pub plane: Option<Pose>,
 }
 
+/// How long each era stays on the stage.
+pub const ERA_MS: f32 = 9000.0;
+/// How long the plane takes to fly to the next era.
+const FLY_MS: f32 = 1400.0;
+/// How long an era takes to fade before the next one.
+const ERASE_MS: f32 = 600.0;
+/// The time budget of an era's strokes.
+const DRAW_MS: f32 = 1800.0;
+/// Where the plane waits before the first era.
+const START: Pose = Pose {
+    x: 500.0,
+    y: 262.0,
+    a: 0.0,
+    s: 1.0,
+};
+
+/// The film's own clock: `t` made finite and not negative.
+fn clock(t: f32) -> f32 {
+    if t.is_finite() { t.max(0.0) } else { 0.0 }
+}
+
+/// The leg the plane is on at `t` (0 = the first era of the first round) and
+/// how far into it, in milliseconds.
+fn leg_at(t: f32) -> (usize, f32) {
+    let t = clock(t);
+    // `as` saturates; at that point the film has run for years.
+    let n = (t / ERA_MS) as usize;
+    (n, t.rem_euclid(ERA_MS).clamp(0.0, ERA_MS))
+}
+
+/// The era shown at `t` milliseconds after the install started.
+pub fn era_at(t: f32) -> usize {
+    leg_at(t).0 % SCENES.len()
+}
+
+/// Where the plane is when leg `n` starts: the guide of the era before it.
+fn leg_start(n: usize) -> P {
+    match n.checked_sub(1) {
+        None => (START.x, START.y),
+        Some(p) => scene(p % SCENES.len()).guide,
+    }
+}
+
+/// The flight of leg `n`, starting at 0 ms, from the era before it to era
+/// `n`, with the plane heading the way the flight before it ended.
+fn leg(n: usize) -> Flight {
+    let arc = |n: usize| {
+        if n % SCENES.len() % 2 == 1 {
+            -0.22
+        } else {
+            0.22
+        }
+    };
+    let (x, y) = leg_start(n);
+    let a = match n.checked_sub(1) {
+        None => START.a,
+        Some(p) => {
+            let (px, py) = leg_start(p);
+            let before = Pose {
+                x: px,
+                y: py,
+                ..START
+            };
+            Flight::new(0.0, FLY_MS, before, (x, y, 1.0), arc(p), None)
+                .to
+                .a
+        }
+    };
+    let g = scene(n % SCENES.len()).guide;
+    Flight::new(
+        0.0,
+        FLY_MS,
+        Pose { x, y, a, s: 1.0 },
+        (g.0, g.1, 1.0),
+        arc(n),
+        None,
+    )
+}
+
+/// The plane's pose at `t` in the looping film.
+pub fn loop_pose(t: f32) -> Pose {
+    let (n, local) = leg_at(t);
+    leg(n).pose(local)
+}
+
+/// The looping film at `t` milliseconds after the install started: each era
+/// in turn for [`ERA_MS`], then round again.
+pub fn loop_frame(t: f32) -> Frame {
+    let (n, local) = leg_at(t);
+    let f = leg(n);
+    let alpha = 1.0 - ((local - (ERA_MS - ERASE_MS)) / ERASE_MS).clamp(0.0, 1.0);
+    Frame {
+        layers: vec![Layer {
+            content: Content::Scene(n % SCENES.len()),
+            plot: Plot {
+                t: local,
+                total: DRAW_MS,
+                alpha,
+                dy: 0.0,
+            },
+            trail: Some((f, f.progress(local))),
+        }],
+        plane: Some(f.pose(local)),
+    }
+}
+
+/// The end of the film, `local` milliseconds after the install finished at
+/// `t0` of the loop: the era on the stage fades, the plane flies to the
+/// middle and the view zooms onto "SKETCH LINUX".
+pub fn closing_frame(local: f32, t0: f32) -> Frame {
+    let local = clock(local);
+    let (n, at) = leg_at(t0);
+    let mut f = finale_frame(local, loop_pose(t0));
+    let fade = 1.0 - (local / ERASE_MS).clamp(0.0, 1.0);
+    if fade > 0.0 {
+        let alpha = 1.0 - ((at - (ERA_MS - ERASE_MS)) / ERASE_MS).clamp(0.0, 1.0);
+        f.layers.insert(
+            0,
+            Layer {
+                content: Content::Scene(n % SCENES.len()),
+                plot: Plot {
+                    t: at + local,
+                    total: DRAW_MS,
+                    alpha: alpha * fade,
+                    dy: 0.0,
+                },
+                trail: None,
+            },
+        );
+    }
+    f
+}
+
 /// The finale, `local` milliseconds after it starts, from the plane's pose.
-pub fn finale_frame(local: f32, from: Pose, installed: bool) -> Frame {
+pub fn finale_frame(local: f32, from: Pose) -> Frame {
     let f = Flight::new(0.0, 1700.0, from, (470.0, 262.0, 1.0), 0.3, Some(0.0));
     let mut plane = f.pose(local);
     let z = ease((local - 1700.0) / 1500.0);
@@ -691,7 +803,7 @@ pub fn finale_frame(local: f32, from: Pose, installed: bool) -> Frame {
         plane.s = 1.0 + (ZOOM - 1.0) * z;
     }
     let mut layers = vec![Layer {
-        content: Content::Finale { installed },
+        content: Content::Finale,
         plot: Plot {
             t: local - 3200.0,
             total: 900.0,
@@ -702,7 +814,7 @@ pub fn finale_frame(local: f32, from: Pose, installed: bool) -> Frame {
     }];
     if local < 1700.0 {
         layers.push(Layer {
-            content: Content::Finale { installed },
+            content: Content::Finale,
             plot: Plot {
                 t: -1.0,
                 total: 1.0,
@@ -794,5 +906,80 @@ impl<Message> canvas::Program<Message> for Stage {
             return Vec::new();
         }
         vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn near(a: Pose, b: Pose) -> bool {
+        let da = (a.a - b.a).rem_euclid(360.0);
+        (a.x - b.x).abs() < 0.5
+            && (a.y - b.y).abs() < 0.5
+            && (a.s - b.s).abs() < 0.01
+            && da.min(360.0 - da) < 0.5
+    }
+
+    #[test]
+    fn eras_play_in_turn_and_loop() {
+        let n = SCENES.len();
+        for k in 0..3 * n {
+            let t = k as f32 * ERA_MS + ERA_MS / 2.0;
+            assert_eq!(era_at(t), k % n);
+        }
+        assert_eq!(era_at(n as f32 * ERA_MS), 0);
+    }
+
+    #[test]
+    fn the_plane_does_not_jump_between_eras() {
+        for k in 1..2 * SCENES.len() + 1 {
+            let edge = k as f32 * ERA_MS;
+            assert!(
+                near(loop_pose(edge - 0.01), loop_pose(edge)),
+                "jump at era edge {k}: {:?} -> {:?}",
+                loop_pose(edge - 0.01),
+                loop_pose(edge)
+            );
+        }
+        // It rests on the guide of each era once it has arrived.
+        for k in 0..SCENES.len() {
+            let p = loop_pose(k as f32 * ERA_MS + FLY_MS + 100.0);
+            let g = scene(k).guide;
+            assert!((p.x - g.0).abs() < 0.01 && (p.y - g.1).abs() < 0.01);
+        }
+        assert!(near(loop_pose(0.0), START));
+    }
+
+    #[test]
+    fn odd_times_do_not_panic() {
+        for t in [
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            1e12,
+        ] {
+            let f = loop_frame(t);
+            assert_eq!(f.layers.len(), 1);
+            let p = f.plane.unwrap_or(START);
+            assert!(p.x.is_finite() && p.y.is_finite() && p.a.is_finite());
+            let c = closing_frame(t, t);
+            assert!(c.plane.is_some_and(|p| p.x.is_finite() && p.s.is_finite()));
+            era_at(t);
+        }
+    }
+
+    #[test]
+    fn the_end_is_sketch_linux() {
+        let f = closing_frame(10_000.0, 3.5 * ERA_MS);
+        assert!(f.layers.iter().all(|l| l.content == Content::Finale));
+        let first = closing_frame(0.0, 3.5 * ERA_MS);
+        assert_eq!(
+            first.layers.first().map(|l| l.content),
+            Some(Content::Scene(3))
+        );
+        assert!(near(first.plane.unwrap_or(START), loop_pose(3.5 * ERA_MS)));
     }
 }

@@ -3,6 +3,7 @@
 //! machine goes through the backend, on threads, never in the UI loop.
 
 pub mod film;
+pub mod focus;
 pub mod frame;
 pub mod opening;
 pub mod plot;
@@ -38,7 +39,7 @@ use sketch_installer::model::{Choices, Sheet};
 use sketch_installer::probe::System;
 use sketch_installer::secret::Secret;
 
-use film::{Content, Flight, Frame, Pose};
+use film::Frame;
 use frame::{BOTTOM, PAD_X, PAD_Y, RAIL, ZONE};
 use style::Colors;
 
@@ -233,11 +234,8 @@ pub struct Running {
     pub outcome: Option<Outcome>,
     pub show_log: bool,
     pub cancelling: bool,
-    // The film of the install: one era per group of steps.
-    pub scene: usize,
-    pub scene_t0: f32,
-    pub flight: Flight,
-    pub finale: Option<(f32, Pose)>,
+    /// When the install finished (ms since it started): the film ends then.
+    pub finale: Option<f32>,
 }
 
 impl Running {
@@ -247,21 +245,9 @@ impl Running {
 
     pub fn film(&self, now: Instant) -> Frame {
         let t = self.ms(now);
-        if let Some((t0, from)) = self.finale {
-            return film::finale_frame(t - t0, from, true);
-        }
-        Frame {
-            layers: vec![film::Layer {
-                content: Content::Scene(self.scene),
-                plot: plot::Plot {
-                    t: t - self.scene_t0,
-                    total: 1800.0,
-                    alpha: 1.0,
-                    dy: 0.0,
-                },
-                trail: Some((self.flight, self.flight.progress(t))),
-            }],
-            plane: Some(self.flight.pose(t)),
+        match self.finale {
+            Some(t0) => film::closing_frame(t - t0, t0),
+            None => film::loop_frame(t),
         }
     }
 
@@ -483,7 +469,7 @@ impl App {
         }
         let animating = self.film == Some(Film::Playing)
             || self.install.as_ref().is_some_and(|r| {
-                r.outcome.is_none() || r.finale.is_some_and(|(t0, _)| r.ms(self.now) - t0 < 6000.0)
+                r.outcome.is_none() || r.finale.is_some_and(|t0| r.ms(self.now) - t0 < 6000.0)
             });
         if animating {
             subs.push(iced::window::frames().map(Message::Frame));
@@ -544,6 +530,15 @@ impl App {
                     self.show_installer();
                 }
                 self.power_menu = false;
+            }
+            Message::Key(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Tab),
+                modifiers,
+                ..
+            }) => {
+                if self.film.is_none() && matches!(self.screen, Screen::Sheet(_)) {
+                    return focus::tab(!modifiers.shift());
+                }
             }
             Message::Key(_) => {}
             Message::SkipFilm => self.show_installer(),
@@ -1050,7 +1045,6 @@ impl App {
             self.install_error = Some(Error::Bug(format!("the install could not start: {e}")));
             return;
         }
-        let g = film::scene(0).guide;
         let now = Instant::now();
         self.install = Some(Running {
             job,
@@ -1066,21 +1060,6 @@ impl App {
             outcome: None,
             show_log: true,
             cancelling: false,
-            scene: 0,
-            scene_t0: 0.0,
-            flight: Flight::new(
-                0.0,
-                1400.0,
-                Pose {
-                    x: 500.0,
-                    y: 262.0,
-                    a: 0.0,
-                    s: 1.0,
-                },
-                (g.0, g.1, 1.0),
-                0.22,
-                None,
-            ),
             finale: None,
         });
         self.now = now;
@@ -1100,16 +1079,6 @@ impl App {
                         }
                         r.current = Some(s);
                         r.frac = 0.0;
-                        let scene = s.index() * film::SCENES.len() / Step::ALL.len();
-                        if scene != r.scene {
-                            let t = r.ms(now);
-                            let from = r.flight.pose(t);
-                            let g = film::scene(scene).guide;
-                            let arc = if scene % 2 == 1 { -0.22 } else { 0.22 };
-                            r.flight = Flight::new(t, 1400.0, from, (g.0, g.1, 1.0), arc, None);
-                            r.scene = scene;
-                            r.scene_t0 = t;
-                        }
                     }
                     install::Event::Progress(_, f) => r.frac = f,
                     install::Event::Done(s) => {
@@ -1131,8 +1100,7 @@ impl App {
                 },
                 Ok(Progress::End(o)) => {
                     if o == Outcome::Installed {
-                        let t = r.ms(now);
-                        r.finale = Some((t, r.flight.pose(t)));
+                        r.finale = Some(r.ms(now));
                         r.outcome = Some(o);
                     } else {
                         // Cancelled or started over: back to the review, disks as the screen says.
